@@ -2795,6 +2795,270 @@ static void launch_mm_hilo(ggml_cuda_pool & pool, const uint32_t * codes, const 
     }
 }
 
+
+// ---- INT8 verification product: 2-16 tokens on RDNA4 WMMA ----------------------------------------------------
+// The draft-verification batches of speculative decoding. Each weight tile is decoded once for all tokens: the
+// lanes turn their 8 states into signed bytes (byte sum - 128 = value - 2) and two 16 x 16 x 16 INT8 WMMA per block
+// of 32 inputs multiply them with the tokens' INT8 activations, accumulating in int32 from 2 x the block sum of
+// each token's activations (which restores the -2). Activations are quantized per token and block of 32 inputs
+// with the tile scales s16 folded in, and stored in the order of a decoded tile word (byte b of word w is input
+// 2w + (b & 1) + 8 (b >> 1) of the 16-input tile), so each lane packs its own states without a reorder.
+// GGML_TRELLIS_HIP_I8=0 keeps the FP32 GEMV.
+
+constexpr int I8_MAX_TOKENS = 16;
+
+static bool hip_i8_enabled() {
+    static const bool on = [] {
+        const char * s = getenv("GGML_TRELLIS_HIP_I8");
+        return s == nullptr || atoi(s) != 0;
+    }();
+    return on;
+}
+
+// one thread per token and block of 32 inputs: q (16 bytes per tile, permuted as above), meta = (sum, scale)
+static __global__ void __launch_bounds__(256) k_quant_i8(
+        const float * __restrict__ x, const half * __restrict__ s16, uint32_t * __restrict__ q,
+        int2 * __restrict__ meta, int K, int batch) {
+    const int blocks = K >> 5;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= blocks * batch) {
+        return;
+    }
+    const int token = idx / blocks;
+    const int blk   = idx - token * blocks;
+    const float4 * xr = reinterpret_cast<const float4 *>(x + (int64_t) token * K + 32 * blk);
+    float v[32];
+    float amax = 0.0f;
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+        const float sc = __half2float(s16[2 * blk + t]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float4 f = xr[4 * t + i];
+            v[16 * t + 4 * i + 0] = f.x * sc;
+            v[16 * t + 4 * i + 1] = f.y * sc;
+            v[16 * t + 4 * i + 2] = f.z * sc;
+            v[16 * t + 4 * i + 3] = f.w * sc;
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        amax = fmaxf(amax, fabsf(v[i]));
+    }
+    const float id = amax > 0.0f ? 127.0f / amax : 0.0f;
+    int sum = 0;
+    uint32_t words[8];
+#pragma unroll
+    for (int t = 0; t < 2; ++t) {
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            uint32_t word = 0;
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const int qi = (int) rintf(v[16 * t + 2 * w + (b & 1) + 8 * (b >> 1)] * id);
+                sum += qi;
+                word |= (uint32_t) (qi & 0xFF) << (8 * b);
+            }
+            words[4 * t + w] = word;
+        }
+    }
+    uint4 * qo = reinterpret_cast<uint4 *>(q + ((int64_t) token * (K >> 4) + 2 * blk) * 4);
+    qo[0] = make_uint4(words[0], words[1], words[2], words[3]);
+    qo[1] = make_uint4(words[4], words[5], words[6], words[7]);
+    meta[(int64_t) token * blocks + blk] = make_int2(sum, __float_as_int(amax / 127.0f));
+}
+
+// The state hash st * 0x83DCD12D (st < 2^16) as two full-rate 24-bit multiplies of the 16-bit halves of the
+// constant, which come in opaque (hlo, hhi) so that the compiler cannot fold them back into one quarter-rate
+// 32-bit multiply. Defining TRELLIS_I8_MUL32 keeps the plain multiply.
+static __device__ __forceinline__ uint32_t i8_hash(uint32_t st, uint32_t hlo, uint32_t hhi) {
+#ifdef TRELLIS_I8_MUL32
+    GGML_UNUSED(hlo); GGML_UNUSED(hhi);
+    return st * 0x83DCD12Du;
+#else
+    return __umul24(st, hlo) + (__umul24(st, hhi) << 16);
+#endif
+}
+
+// four signed bytes (digit sum - 128) from four states, two states per pair of dot4: the digit sum of the first
+// (digits 0..63 per byte) times 1 plus 4 x the digits of the second times 64 puts the two sums in two bytes
+static __device__ __forceinline__ uint32_t i8_pack4(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3,
+                                                    uint32_t hlo, uint32_t hhi) {
+    const uint32_t h0 = i8_hash(s0, hlo, hhi), h1 = i8_hash(s1, hlo, hhi);
+    const uint32_t h2 = i8_hash(s2, hlo, hhi), h3 = i8_hash(s3, hlo, hhi);
+    const uint32_t lo = __builtin_amdgcn_udot4(h1 & 0xFCFCFCFCu, 0x40404040u,
+                        __builtin_amdgcn_udot4((h0 >> 2) & 0x3F3F3F3Fu, 0x01010101u, 0u, false), false);
+    const uint32_t hi = __builtin_amdgcn_udot4(h3 & 0xFCFCFCFCu, 0x40404040u,
+                        __builtin_amdgcn_udot4((h2 >> 2) & 0x3F3F3F3Fu, 0x01010101u, 0u, false), false);
+    return (lo | (hi << 16)) ^ 0x80808080u;
+}
+
+// a workgroup of 4 waves per 16 output rows, the waves taking every fourth block of 32 inputs of the k range
+// (blockIdx.y of gridDim.y); with gridDim.y > 1 the partial sums are added to y (zeroed by the host)
+template <int BITS>
+static __global__ void __launch_bounds__(128) k_product_verify_i8(
+        const uint32_t * __restrict__ codes, const uint32_t * __restrict__ q, const int2 * __restrict__ meta,
+        float * __restrict__ y, int K, int N, int batch) {
+#if defined(AMD_WMMA_128B_AVAILABLE)
+    using namespace ggml_cuda_mma;
+    constexpr int NW = 8 * BITS;
+    __shared__ float red[4][256];
+
+    const int lane = threadIdx.x & 31;
+    const int wave = threadIdx.x >> 5;
+    const int row_tile = blockIdx.x;
+    const int kt = K >> 4;
+    const int blocks = kt >> 1;
+    const int chunk = (blocks + gridDim.y - 1) / gridDim.y;
+    const int b_begin = blockIdx.y * chunk;
+    const int b_end = min(blocks, b_begin + chunk);
+    const uint32_t * tiles = codes + (int64_t) row_tile * kt * NW;
+    const anchor_plan<BITS> plan = anchor_plan<BITS>::make(lane);
+    uint32_t hlo = 0xD12Du, hhi = 0x83DCu;
+    asm volatile("" : "+v"(hlo), "+v"(hhi));
+
+    // A (weights): this lane holds row R and words 2 (lane / 16) + {0, 1}, decoded by lane 4 (R % 8) + word as its
+    // first (R < 8) or second four states
+    const int R = lane & 15;
+    const int src = 4 * (R & 7) + 2 * (lane >> 4);
+    const bool upper = R >= 8;
+    // B (activations): token lane % 16, words 2 (lane / 16) + {0, 1}. The WMMA result has the same token on the lane
+    // and rows 8 (lane / 16) + l in its registers (the transpose of the ggml tile indices on WMMA128)
+    const int tok = lane & 15;
+    const bool tok_live = tok < batch;
+    const int row_c0 = 8 * (lane >> 4);
+
+    constexpr int ANCH = anchor_plan<BITS>::ANCH;
+    // the 2 NW code words of a block (two consecutive tiles) are read with coalesced loads, one word per lane, and
+    // pass through this wave's shared memory to the lanes that decode them; the code words, activations and meta of
+    // the next block are read while this one is decoded and multiplied
+    constexpr int BW = 2 * NW;
+    constexpr int LOADS = (BW + 31) / 32;
+    __shared__ uint32_t sh_codes[4][BW];
+    uint32_t cw[LOADS];
+    uint2 act[2];
+    int2 m;
+    auto load = [&](int blk) {
+        const uint32_t * block_codes = tiles + (int64_t) blk * BW;
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j) {
+            if (BW % 32 == 0 || 32 * j + lane < BW) {
+                cw[j] = block_codes[32 * j + lane];
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            act[h] = tok_live ? *reinterpret_cast<const uint2 *>(q + ((int64_t) tok * kt + 2 * blk + h) * 4 + 2 * (lane >> 4))
+                              : make_uint2(0, 0);
+        }
+        m = tok_live ? meta[(int64_t) tok * blocks + blk] : make_int2(0, 0);
+    };
+
+    float acc[8] = {};
+    int blk = b_begin + wave;
+    if (blk < b_end) {
+        load(blk);
+    }
+    for (; blk < b_end; blk += 4) {
+#pragma unroll
+        for (int j = 0; j < LOADS; ++j) {
+            if (BW % 32 == 0 || 32 * j + lane < BW) {
+                sh_codes[wave][32 * j + lane] = cw[j];
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+        uint32_t r[2][ANCH];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+#pragma unroll
+            for (int x = 0; x < ANCH; ++x) {
+                r[h][x] = __builtin_amdgcn_alignbit(sh_codes[wave][h * NW + plan.w0[x]], sh_codes[wave][h * NW + plan.w1[x]], plan.sh[x]);
+            }
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+        const uint2 cur_act[2] = { act[0], act[1] };
+        const int2 cur_m = m;
+        if (blk + 4 < b_end) {
+            load(blk + 4);
+        }
+        tile<16, 16, int> D;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            D.x[l] = 2 * cur_m.x;
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint32_t lo = i8_pack4(anchored_state<BITS, 0>(r[h]), anchored_state<BITS, 1>(r[h]),
+                                         anchored_state<BITS, 2>(r[h]), anchored_state<BITS, 3>(r[h]), hlo, hhi);
+            const uint32_t hi = i8_pack4(anchored_state<BITS, 4>(r[h]), anchored_state<BITS, 5>(r[h]),
+                                         anchored_state<BITS, 6>(r[h]), anchored_state<BITS, 7>(r[h]), hlo, hhi);
+            tile<16, 4, int> A;
+            tile<16, 4, int> B;
+            const uint32_t lo0 = __shfl(lo, src, 32);
+            const uint32_t hi0 = __shfl(hi, src, 32);
+            const uint32_t lo1 = __shfl(lo, src + 1, 32);
+            const uint32_t hi1 = __shfl(hi, src + 1, 32);
+            A.x[0] = (int) (upper ? hi0 : lo0);
+            A.x[1] = (int) (upper ? hi1 : lo1);
+            B.x[0] = (int) cur_act[h].x;
+            B.x[1] = (int) cur_act[h].y;
+            mma(D, A, B);
+        }
+        const float sc = __int_as_float(cur_m.y);
+#pragma unroll
+        for (int l = 0; l < 8; ++l) {
+            acc[l] += (float) D.x[l] * sc;
+        }
+    }
+
+#pragma unroll
+    for (int l = 0; l < 8; ++l) {
+        red[wave][16 * tok + row_c0 + l] = acc[l];
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 256; i += 128) {
+        const int t = i >> 4;
+        const int row = 16 * row_tile + (i & 15);
+        if (t < batch) {
+            const float v = red[0][i] + red[1][i] + red[2][i] + red[3][i];
+            if (gridDim.y == 1) {
+                y[(int64_t) t * N + row] = v;
+            } else {
+                atomicAdd(y + (int64_t) t * N + row, v);
+            }
+        }
+    }
+#else
+    GGML_UNUSED(codes); GGML_UNUSED(q); GGML_UNUSED(meta); GGML_UNUSED(y);
+    GGML_UNUSED(K); GGML_UNUSED(N); GGML_UNUSED(batch);
+    NO_DEVICE_CODE;
+#endif // defined(AMD_WMMA_128B_AVAILABLE)
+}
+
+template <int BITS>
+static void launch_verify_i8(ggml_cuda_pool & pool, const uint32_t * codes, const half * s16, const float * in,
+                             float * out, int K, int N, int batch, cudaStream_t stream) {
+    const int blocks = K >> 5;
+    ggml_cuda_pool_alloc<uint32_t> q(pool, (size_t) batch * (K >> 2));
+    ggml_cuda_pool_alloc<int2> meta(pool, (size_t) batch * blocks);
+    const int nq = blocks * batch;
+    k_quant_i8<<<(nq + 255) / 256, 256, 0, stream>>>(in, s16, q.ptr, meta.ptr, K, batch);
+    const int row_tiles = N >> 4;
+    // about 512 workgroups at least: few output rows (the 48-row delta-net projections) split the k range
+    int splits = 1;
+    if (row_tiles < 256) {
+        splits = std::min(std::max(1, 512 / row_tiles), std::max(1, blocks / 8));
+    }
+    if (splits > 1) {
+        CUDA_CHECK(cudaMemsetAsync(out, 0, (size_t) batch * N * sizeof(float), stream));
+    }
+    k_product_verify_i8<BITS><<<dim3(row_tiles, splits, 1), 128, 0, stream>>>(codes, q.ptr, meta.ptr, out, K, N, batch);
+}
+
 #define TRELLIS_HIP_MV_LAUNCH(BITS, COLS)                                                                  \
     k_product_mv_v2<BITS, COLS><<<dim3((N + 127) / 128, (batch + (COLS) - 1) / (COLS), 1), 256, 0, stream>>>( \
         codes, s16, in, out, nullptr, nullptr, 0, nullptr, K, N, batch, 1)
@@ -2804,6 +3068,8 @@ static void launch_mm_hilo(ggml_cuda_pool & pool, const uint32_t * codes, const 
         if (batch == 1) {                                                                                  \
             k_product_mv_v2<BITS, 1><<<dim3((N + 127) / 128, splits, 1), 256, 0, stream>>>(                \
                 codes, s16, in, out, dst, post, fuse_mode, counters, K, N, 1, splits);                     \
+        } else if (i8 && batch >= 3 && batch <= I8_MAX_TOKENS) {                                                      \
+            launch_verify_i8<BITS>(pool, codes, s16, in, out, K, N, batch, stream);                        \
         } else if (wmma && batch >= 9 && N % 16 == 0 && hip_mm_enabled()) {                                \
             if (batch >= 64) {                                                                             \
                 launch_mm_hilo<BITS>(pool, codes, s16, in, out, post, fuse_mode, K, N, batch, prepped_hilo, stream); \
@@ -2827,6 +3093,8 @@ static void product(ggml_cuda_pool & pool, const op_t & o, const float * in, flo
     const int K = o.K, N = o.N;
     const uint32_t * codes = (const uint32_t *) o.w->data;
     const half * s16 = (const half *) o.s16->data;
+    const bool i8 = hip_i8_enabled() && K % 32 == 0 && N % 16 == 0 &&
+                    GGML_CUDA_CC_IS_RDNA4(ggml_cuda_info().devices[ggml_cuda_get_device()].cc);
     switch (o.bits) {
         TRELLIS_HIP_CASE(1);
         TRELLIS_HIP_CASE(2);
