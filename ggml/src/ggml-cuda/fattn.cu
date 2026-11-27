@@ -198,6 +198,13 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
     ggml_cuda_flash_attn_ext_mma_f16_case<DKQ, DV, 64/ncols2, ncols2, type_K, type_V>(ctx, dst);
 }
 
+static bool ggml_cuda_fattn_use_rdna4_wmma_gqa6(
+        int cc, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, int gqa_ratio, int64_t n_kv) {
+    return GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc) && gqa_ratio == 6 &&
+        Q->ne[0] == 256 && Q->ne[1] >= 3 && Q->ne[1] <= 8 && Q->ne[3] == 1 && n_kv >= 8192 &&
+        K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0;
+}
+
 template <int DKQ, int DV, ggml_type type_K, ggml_type type_V>
 static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -255,6 +262,14 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols2(ggml_backend_cuda_con
             return;
         } else {
             GGML_ABORT("fatal error");
+        }
+    }
+
+    if constexpr (DKQ == 256 && DV == 256) {
+        if (use_gqa_opt && ggml_cuda_fattn_use_rdna4_wmma_gqa6(cc, Q, K, V, gqa_ratio, n_kv)) {
+            // Share the K/V tile across all six heads. The kernel masks the extra two columns.
+            ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 8, type_K, type_V>(ctx, dst);
+            return;
         }
     }
 
@@ -795,6 +810,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         if (Q->ne[0] > 256 && gqa_opt_applies && Q->ne[1] * gqa_ratio_eff > 128) {
             return BEST_FATTN_KERNEL_MMA_F16;
         }
+    }
+
+    if (gqa_opt_applies && ggml_cuda_fattn_use_rdna4_wmma_gqa6(cc, Q, K, V, gqa_ratio, n_kv)) {
+        return BEST_FATTN_KERNEL_MMA_F16;
     }
 
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
