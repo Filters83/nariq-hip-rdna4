@@ -351,6 +351,7 @@ struct common_params_speculative_draft {
     bool backend_sampling = true; // offload draft sampling to the backend (default: on)
 
     bool probabilistic = false; // sample the draft and verify by rejection, instead of argmax and match
+    float temperature = -1.0f; // inherit the target temperature unless set
 
     common_params_model mparams;
 

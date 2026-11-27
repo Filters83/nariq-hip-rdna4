@@ -1718,8 +1718,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
 
-            // greedy keeps temperature 1, sampling uses the target's
-            const float temp = sample ? dp.temp : 1.0f;
+            // Probabilistic drafting can override the target temperature.
+            const float draft_temp = params.temperature > 0.0f ? params.temperature : dp.temp;
+            const float temp = sample ? draft_temp : 1.0f;
 
             if (sample && dflash2_seed[seq_id] != dp.seed) {
                 dflash2_seed[seq_id] = dp.seed;
