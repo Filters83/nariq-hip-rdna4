@@ -2031,6 +2031,14 @@ static __global__ void __launch_bounds__(32) k_product_mm_16x16_hilo(
     const int kb_start = split * kt_per_split;
     const int kb_end   = min(kb_start + kt_per_split, kt);
     if (kb_start >= kb_end) {
+        // an empty k range still owns a slice of y: write its zeros
+        const int ccol = col0 + (lane & 15);
+        if (ccol < batch) {
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                y[((int64_t) split * batch + ccol) * N + row0 + wmma_c_row(lane, l)] = 0.0f;
+            }
+        }
         return;
     }
 
@@ -2122,13 +2130,8 @@ static __global__ void __launch_bounds__(32) k_product_mm_16x16_hilo(
     if (ccol < batch) {
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
-            const float val = d.x[l] * 0.25f;
-            float * dst = &y[(int64_t) ccol * N + row0 + wmma_c_row(lane, l)];
-            if (splits > 1) {
-                atomicAdd(dst, val);
-            } else {
-                *dst = val;
-            }
+            // with splits > 1, y holds one slice per split, added in a fixed order by k_sum_splits
+            y[((int64_t) split * batch + ccol) * N + row0 + wmma_c_row(lane, l)] = d.x[l] * 0.25f;
         }
     }
 }
@@ -2759,6 +2762,26 @@ static inline bool op_uses_hilo_mm(const op_t & o, int batch, bool wmma) {
     return wmma && batch >= 64 && o.N % 16 == 0 && hip_mm_enabled();
 }
 
+// The k-split partial slices [splits][count] added in a fixed order: unlike atomic adds, the result does not depend
+// on the order in which the workgroups finish (the 48-row delta-net projections feed a recurrent state, where
+// rounding differences between runs grow over long contexts)
+static __global__ void __launch_bounds__(256) k_sum_splits(const float * __restrict__ part, float * __restrict__ out,
+                                                           int splits, int64_t count) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+    float v = part[i];
+    for (int sp = 1; sp < splits; ++sp) {
+        v += part[sp * count + i];
+    }
+    out[i] = v;
+}
+
+static void sum_splits(const float * part, float * out, int splits, int64_t count, cudaStream_t stream) {
+    k_sum_splits<<<(int) ((count + 255) / 256), 256, 0, stream>>>(part, out, splits, count);
+}
+
 template <int BITS>
 static void launch_mm_hilo(ggml_cuda_pool & pool, const uint32_t * codes, const half * s16,
                            const float * in, float * out, const float * post, int fuse_mode,
@@ -2776,11 +2799,13 @@ static void launch_mm_hilo(ggml_cuda_pool & pool, const uint32_t * codes, const 
         const int gy = (batch + 15) / 16;
         const int base_wgs = (N / 16) * gy;
         const int splits = (base_wgs < 256 && kt >= 64) ? std::min(4, std::max(1, (384 + base_wgs - 1) / base_wgs)) : 1;
-        if (splits > 1) {
-            CUDA_CHECK(cudaMemsetAsync(out, 0, (size_t) batch * N * sizeof(float), stream));
-        }
+        const int64_t count = (int64_t) batch * N;
+        ggml_cuda_pool_alloc<float> part(pool, splits > 1 ? (size_t) splits * count : 0);
         const dim3 grid(N / 16, gy, splits);
-        k_product_mm_16x16_hilo<BITS><<<grid, 32, 0, stream>>>(codes, x_hilo, out, K, N, batch, splits);
+        k_product_mm_16x16_hilo<BITS><<<grid, 32, 0, stream>>>(codes, x_hilo, splits > 1 ? part.ptr : out, K, N, batch, splits);
+        if (splits > 1) {
+            sum_splits(part.ptr, out, splits, count, stream);
+        }
         return;
     }
     const int gx = (N / 16 + 7) / 8;
@@ -2898,7 +2923,7 @@ static __device__ __forceinline__ uint32_t i8_pack4(uint32_t s0, uint32_t s1, ui
 }
 
 // a workgroup of 4 waves per 16 output rows, the waves taking every fourth block of 32 inputs of the k range
-// (blockIdx.y of gridDim.y); with gridDim.y > 1 the partial sums are added to y (zeroed by the host)
+// (blockIdx.y of gridDim.y); with gridDim.y > 1 each split writes its own slice of y
 template <int BITS>
 static __global__ void __launch_bounds__(32 * I8_WAVES) k_product_verify_i8(
         const uint32_t * __restrict__ codes, const uint32_t * __restrict__ q, const int2 * __restrict__ meta,
@@ -3033,11 +3058,8 @@ static __global__ void __launch_bounds__(32 * I8_WAVES) k_product_verify_i8(
             for (int w = 0; w < I8_WAVES; ++w) {
                 v += red[w][i];
             }
-            if (gridDim.y == 1) {
-                y[(int64_t) t * N + row] = v;
-            } else {
-                atomicAdd(y + (int64_t) t * N + row, v);
-            }
+            // with several k splits, y holds one slice per split (added in a fixed order by k_sum_splits)
+            y[((int64_t) blockIdx.y * batch + t) * N + row] = v;
         }
     }
 #else
@@ -3061,10 +3083,13 @@ static void launch_verify_i8(ggml_cuda_pool & pool, const uint32_t * codes, cons
     if (row_tiles < 256) {
         splits = std::min(std::max(1, 512 / row_tiles), std::max(1, blocks / 8));
     }
+    const int64_t count = (int64_t) batch * N;
+    ggml_cuda_pool_alloc<float> part(pool, splits > 1 ? (size_t) splits * count : 0);
+    k_product_verify_i8<BITS><<<dim3(row_tiles, splits, 1), 32 * I8_WAVES, 0, stream>>>(
+        codes, q.ptr, meta.ptr, splits > 1 ? part.ptr : out, K, N, batch);
     if (splits > 1) {
-        CUDA_CHECK(cudaMemsetAsync(out, 0, (size_t) batch * N * sizeof(float), stream));
+        sum_splits(part.ptr, out, splits, count, stream);
     }
-    k_product_verify_i8<BITS><<<dim3(row_tiles, splits, 1), 32 * I8_WAVES, 0, stream>>>(codes, q.ptr, meta.ptr, out, K, N, batch);
 }
 
 #define TRELLIS_HIP_MV_LAUNCH(BITS, COLS)                                                                  \
