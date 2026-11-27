@@ -5,6 +5,55 @@
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
 
+#if defined(GGML_USE_HIP)
+template <>
+__host__ __device__ auto ggml_cuda_fattn_kv_dtype<GGML_TYPE_Q4_0>() {
+    return block_q4_0{};
+}
+
+template <int warp_size, int nwarps, int I, int J, int stride_tile, bool oob_check>
+struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oob_check, false, false, false, block_q4_0, half2> {
+    static __device__ __forceinline__ void load(
+            const block_q4_0 * const __restrict__ KV, half2 * const __restrict__ tile,
+            const int, const int stride_KV, const int first_row, const int valid_rows, const int32_t *) {
+        static_assert(J == 256, "unsupported Q4_0 tile width");
+        constexpr int groups_per_block = QK4_0/8;
+        constexpr int groups_per_row = J/8;
+        for (int offset = 0; offset < I*groups_per_row; offset += nwarps*warp_size) {
+            const int index = offset + threadIdx.y*warp_size + threadIdx.x;
+            const int row = index/groups_per_row;
+            const int group = index % groups_per_row;
+            if (row >= I) {
+                break;
+            }
+
+            uint32_t qs = 0;
+            half2 scale = __float2half2_rn(0.0f);
+            if (!oob_check || row < valid_rows) {
+                const block_q4_0 & block = KV[int64_t(first_row + row)*stride_KV + group/groups_per_block];
+                qs = get_int_b2(block.qs, group % groups_per_block);
+                scale = __half2half2(block.d);
+            }
+
+            half2 * out = tile + row*stride_tile + group/groups_per_block*(QK4_0/2) + 2*(group % groups_per_block);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint32_t q = qs >> (16*j);
+                // The low bits of FP16 1024 encode whole integers.
+                const uint32_t low_bits  = 0x64006400u | (q & 0x000fu)        | ((q & 0x0f00u) << 8);
+                const uint32_t high_bits = 0x64006400u | ((q >> 4) & 0x0fu) | ((q & 0xf000u) << 4);
+                half2 low, high;
+                ggml_cuda_memcpy_1<sizeof(half2)>(&low,  &low_bits);
+                ggml_cuda_memcpy_1<sizeof(half2)>(&high, &high_bits);
+                const half2 bias = __float2half2_rn(1032.0f);
+                out[j] = __hmul2(__hsub2(low, bias), scale);
+                out[j + QK4_0/4] = __hmul2(__hsub2(high, bias), scale);
+            }
+        }
+    }
+};
+#endif
+
 #if !defined(GGML_USE_MUSA)
 
 // one list per group of ncols1 queries: a column is selected if any query of the group can see it
@@ -588,6 +637,9 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
+#if defined(GGML_USE_HIP)
+    BEST_FATTN_KERNEL_MMA_Q4_0,
+#endif
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -813,7 +865,11 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     }
 
     if (gqa_opt_applies && ggml_cuda_fattn_use_rdna4_wmma_gqa6(cc, Q, K, V, gqa_ratio, n_kv)) {
+#if defined(GGML_USE_HIP)
+        return BEST_FATTN_KERNEL_MMA_Q4_0;
+#else
         return BEST_FATTN_KERNEL_MMA_F16;
+#endif
     }
 
     // AMD WMMA is faster than the tile kernel if the wide tiles with high arithmetic intensity can be utilized.
@@ -865,6 +921,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
             need_f16_V = V->type == GGML_TYPE_F32 || f16_fallback;
         } break;
+#if defined(GGML_USE_HIP)
+        case BEST_FATTN_KERNEL_MMA_Q4_0:
+#endif
         case BEST_FATTN_KERNEL_NONE:
             break;
     }
@@ -889,6 +948,15 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
+#if defined(GGML_USE_HIP)
+        case BEST_FATTN_KERNEL_MMA_Q4_0:
+            if (dst->src[0]->ne[1] <= 4) {
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 4, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+            } else {
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+            }
+            break;
+#endif
     }
 }
 
