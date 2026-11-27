@@ -2,6 +2,47 @@
 #include "ssm-conv.cuh"
 #include "unary.cuh"
 
+static __global__ void dflash_conv_f32(
+        const float * __restrict__ x, const float * __restrict__ dyn, const float * __restrict__ base,
+        float * __restrict__ dst, int channels, int tokens, int taps, int group_size, int block_size,
+        size_t x_stride, size_t dyn_tap_stride, size_t dyn_token_stride, size_t base_stride) {
+    ggml_cuda_pdl_lc();
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (c >= channels) {
+        return;
+    }
+
+    for (int64_t t = blockIdx.y; t < tokens; t += gridDim.y) {
+        const int position = t % block_size;
+        const float * coef = dyn + size_t(t)*dyn_token_stride + c/group_size;
+        float acc = 0.0f;
+        for (int k = 0; k < taps; ++k) {
+            const float weight = __fadd_rn(coef[k*dyn_tap_stride], base[k*base_stride + c]);
+            const float value = k <= position ? x[size_t(t-k)*x_stride + c] : 0.0f;
+            const float term = __fmul_rn(weight, value);
+            acc = k == 0 ? term : __fadd_rn(acc, term);
+        }
+        dst[size_t(t)*channels + c] = acc;
+    }
+}
+
+void ggml_cuda_op_dflash_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * dyn = dst->src[1];
+    const ggml_tensor * base = dst->src[2];
+    const int block_size = ggml_get_op_params_i32(dst, 0);
+    const int taps = std::min<int64_t>(base->ne[1], block_size);
+    const int group_size = x->ne[0] / dyn->ne[0];
+    constexpr int threads = 256;
+    const dim3 grid((x->ne[0] + threads - 1)/threads, std::min<int64_t>(x->ne[1], 65535), 1);
+    const ggml_cuda_kernel_launch_params params(grid, dim3(threads, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(dflash_conv_f32, params,
+            (const float *) x->data, (const float *) dyn->data, (const float *) base->data, (float *) dst->data,
+            (int) x->ne[0], (int) x->ne[1], taps, group_size, block_size,
+            x->nb[1]/sizeof(float), dyn->nb[1]/sizeof(float), dyn->nb[2]/sizeof(float), base->nb[1]/sizeof(float));
+}
+
 template <bool apply_silu, size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_f32(const float * src0_ptr, const float * src1_ptr,
                                     const float * bias_ptr,

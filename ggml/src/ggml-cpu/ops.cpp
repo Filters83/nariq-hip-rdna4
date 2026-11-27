@@ -10080,6 +10080,36 @@ void ggml_compute_forward_flash_attn_back(
     }
 }
 
+void ggml_compute_forward_dflash_conv(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * x = dst->src[0];
+    const ggml_tensor * dyn = dst->src[1];
+    const ggml_tensor * base = dst->src[2];
+    const int64_t block_size = ggml_get_op_params_i32(dst, 0);
+    const int64_t group_size = x->ne[0] / dyn->ne[0];
+    const int64_t taps = std::min(base->ne[1], block_size);
+
+    const int64_t channels_per_thread = (x->ne[0] + params->nth - 1) / params->nth;
+    const int64_t first_channel = channels_per_thread * params->ith;
+    const int64_t last_channel = std::min(first_channel + channels_per_thread, x->ne[0]);
+
+    for (int64_t t = 0; t < x->ne[1]; ++t) {
+        auto * out = (float *) ((char *) dst->data + t*dst->nb[1]);
+        for (int64_t c = first_channel; c < last_channel; ++c) {
+            float acc = 0.0f;
+            for (int64_t k = 0; k < taps; ++k) {
+                const auto * d = (const float *) ((const char *) dyn->data + k*dyn->nb[1] + t*dyn->nb[2]);
+                const auto * b = (const float *) ((const char *) base->data + k*base->nb[1]);
+                const float v = k <= t % block_size ? ((const float *) ((const char *) x->data + (t-k)*x->nb[1]))[c] : 0.0f;
+                const float weight = d[c/group_size] + b[c];
+                // Round the product before adding it, as in the unfused graph.
+                const volatile float term = weight * v;
+                acc = k == 0 ? term : acc + term;
+            }
+            out[c] = acc;
+        }
+    }
+}
+
 // ggml_compute_forward_ssm_conv
 
 static void ggml_compute_forward_ssm_conv_f32(

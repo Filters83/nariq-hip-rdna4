@@ -1127,9 +1127,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
     "TRELLIS",
     "TRELLIS_GET_ROWS",
+    "DFLASH_CONV",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1246,9 +1247,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
     "trellis(w,x)",
     "trellis_get_rows(w,ids)",
+    "dflash_conv(x,dyn,base)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5809,6 +5811,34 @@ struct ggml_tensor * ggml_ssm_conv(
 }
 
 // ggml_ssm_scan
+
+struct ggml_tensor * ggml_dflash_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * dyn,
+        struct ggml_tensor  * base,
+        int                   block_size) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && dyn->type == GGML_TYPE_F32 && base->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->nb[0] == sizeof(float) && dyn->nb[0] == sizeof(float) && base->nb[0] == sizeof(float));
+
+    const int64_t channels = x->ne[0];
+    const int64_t tokens = x->ne[1];
+    const int64_t taps = base->ne[1];
+
+    GGML_ASSERT(channels > 0 && taps > 0);
+    GGML_ASSERT(x->ne[2] == 1 && x->ne[3] == 1);
+    GGML_ASSERT(base->ne[0] == channels && base->ne[2] == 1 && base->ne[3] == 1);
+    GGML_ASSERT(dyn->ne[0] > 0 && channels % dyn->ne[0] == 0 && dyn->ne[1] == taps && dyn->ne[2] == tokens && dyn->ne[3] == 1);
+    GGML_ASSERT(block_size > 0 && tokens % block_size == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels, tokens);
+    ggml_set_op_params_i32(result, 0, block_size);
+    result->op     = GGML_OP_DFLASH_CONV;
+    result->src[0] = x;
+    result->src[1] = dyn;
+    result->src[2] = base;
+    return result;
+}
 
 struct ggml_tensor * ggml_ssm_scan(
         struct ggml_context * ctx,

@@ -5744,6 +5744,32 @@ struct test_dsv4_hc_chain : public test_case {
 
 
 // GGML_OP_SSM_CONV
+struct test_dflash_conv : public test_case {
+    const int64_t channels;
+    const int64_t groups;
+    const int64_t taps;
+    const int block_size;
+    const int64_t blocks;
+
+    test_dflash_conv(int64_t channels, int64_t groups, int64_t taps, int block_size, int64_t blocks)
+        : channels(channels), groups(groups), taps(taps), block_size(block_size), blocks(blocks) {}
+
+    std::string vars() override {
+        return VARS_TO_STR5(channels, groups, taps, block_size, blocks);
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t tokens = blocks*block_size;
+        auto * x_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, channels + 1, tokens);
+        auto * x = ggml_view_2d(ctx, x_full, channels, tokens, x_full->nb[1], sizeof(float));
+        auto * dyn_full = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, groups, taps, 2, tokens);
+        auto * dyn = ggml_view_3d(ctx, dyn_full, groups, taps, tokens, dyn_full->nb[1], dyn_full->nb[3], dyn_full->nb[2]);
+        auto * base_full = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, channels + 1, taps, 2);
+        auto * base = ggml_view_2d(ctx, base_full, channels, taps, base_full->nb[1], base_full->nb[2]);
+        return ggml_dflash_conv(ctx, x, dyn, base, block_size);
+    }
+};
+
 struct test_ssm_conv : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne_a;
@@ -13573,6 +13599,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_rms_norm_mul_rope({n, 8, 5, 1}, 1e-6f, false, true,  true, mode, true, true, GGML_TYPE_F16, false, true, GGML_TYPE_F32, 64));
         }
     }
+
+    test_cases.emplace_back(new test_dflash_conv(5120, 320, 2, 7, 1));
+    test_cases.emplace_back(new test_dflash_conv(264, 33, 9, 4, 2));
+    test_cases.emplace_back(new test_dflash_conv(64, 1, 4, 1, 3));
 
     for (int64_t d_conv : {2, 3, 4, 7, 9}) {
         for (int64_t d_inner: {1024, 1536, 2048}) {

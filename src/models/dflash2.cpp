@@ -1,6 +1,9 @@
 #include "models.h"
 
 #include "llama-impl.h"
+#include "ggml-backend.h"
+
+#include <cstdlib>
 
 void llama_model_dflash::load_tensors_dflash2() {
     LLAMA_LOAD_LOCALS;
@@ -76,11 +79,26 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
-    ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,
             coeffs->nb[1], coeffs->nb[3], side * coeffs->nb[2]);
 
+    static const bool use_fused = [] {
+        const char * value = std::getenv("LLAMA_DFLASH_CONV_OP");
+        return value == nullptr || std::atoi(value) != 0;
+    }();
+    if (use_fused && base->buffer && !ggml_backend_buffer_is_host(base->buffer)) {
+        const auto dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(base->buffer));
+        if (dev) {
+            auto * base_side = ggml_view_2d(ctx0, base, hidden_size, kernel_size, base->nb[1], side*base->nb[2]);
+            auto * fused = ggml_dflash_conv(ctx0, hidden, coeffs_side, base_side, block_size);
+            if (ggml_backend_dev_supports_op(dev, fused)) {
+                return fused;
+            }
+        }
+    }
+
+    ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeff_all = ggml_cont(ctx0, coeffs_side);
     coeff_all = ggml_reshape_4d(ctx0, coeff_all, 1, n_groups, kernel_size, n_tokens);
     coeff_all = ggml_repeat_4d(ctx0, coeff_all, group_size, n_groups, kernel_size, n_tokens);

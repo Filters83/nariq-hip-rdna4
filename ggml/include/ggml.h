@@ -443,6 +443,7 @@ extern "C" {
         GGML_OP_SIGMOID_BACK,
         GGML_OP_TRELLIS,          // trellis fork: a coded linear (ggml_trellis_mul_mat)
         GGML_OP_TRELLIS_GET_ROWS, // trellis fork: rows of a coded embedding (ggml_trellis_get_rows)
+        GGML_OP_DFLASH_CONV,
 
         GGML_OP_COUNT,
     };
@@ -2388,6 +2389,14 @@ extern "C" {
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
             struct ggml_tensor  * c);
+
+    // Causal convolution in independent blocks. Dynamic coefficients are shared by channel group.
+    GGML_API struct ggml_tensor * ggml_dflash_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * dyn,
+            struct ggml_tensor  * base,
+            int                   block_size);
 
     GGML_API struct ggml_tensor * ggml_ssm_scan(
             struct ggml_context * ctx,
