@@ -2806,6 +2806,10 @@ static void launch_mm_hilo(ggml_cuda_pool & pool, const uint32_t * codes, const 
 // GGML_TRELLIS_HIP_I8=0 keeps the FP32 GEMV.
 
 constexpr int I8_MAX_TOKENS = 16;
+#ifndef TRELLIS_I8_WAVES
+#define TRELLIS_I8_WAVES 8
+#endif
+constexpr int I8_WAVES = TRELLIS_I8_WAVES; // waves per workgroup, each taking every I8_WAVES-th block
 
 static bool hip_i8_enabled() {
     static const bool on = [] {
@@ -2896,13 +2900,13 @@ static __device__ __forceinline__ uint32_t i8_pack4(uint32_t s0, uint32_t s1, ui
 // a workgroup of 4 waves per 16 output rows, the waves taking every fourth block of 32 inputs of the k range
 // (blockIdx.y of gridDim.y); with gridDim.y > 1 the partial sums are added to y (zeroed by the host)
 template <int BITS>
-static __global__ void __launch_bounds__(128) k_product_verify_i8(
+static __global__ void __launch_bounds__(32 * I8_WAVES) k_product_verify_i8(
         const uint32_t * __restrict__ codes, const uint32_t * __restrict__ q, const int2 * __restrict__ meta,
         float * __restrict__ y, int K, int N, int batch) {
 #if defined(AMD_WMMA_128B_AVAILABLE)
     using namespace ggml_cuda_mma;
     constexpr int NW = 8 * BITS;
-    __shared__ float red[4][256];
+    __shared__ float red[I8_WAVES][256];
 
     const int lane = threadIdx.x & 31;
     const int wave = threadIdx.x >> 5;
@@ -2934,7 +2938,7 @@ static __global__ void __launch_bounds__(128) k_product_verify_i8(
     // the next block are read while this one is decoded and multiplied
     constexpr int BW = 2 * NW;
     constexpr int LOADS = (BW + 31) / 32;
-    __shared__ uint32_t sh_codes[4][BW];
+    __shared__ uint32_t sh_codes[I8_WAVES][BW];
     uint32_t cw[LOADS];
     uint2 act[2];
     int2 m;
@@ -2959,7 +2963,7 @@ static __global__ void __launch_bounds__(128) k_product_verify_i8(
     if (blk < b_end) {
         load(blk);
     }
-    for (; blk < b_end; blk += 4) {
+    for (; blk < b_end; blk += I8_WAVES) {
 #pragma unroll
         for (int j = 0; j < LOADS; ++j) {
             if (BW % 32 == 0 || 32 * j + lane < BW) {
@@ -2982,8 +2986,8 @@ static __global__ void __launch_bounds__(128) k_product_verify_i8(
         __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
         const uint2 cur_act[2] = { act[0], act[1] };
         const int2 cur_m = m;
-        if (blk + 4 < b_end) {
-            load(blk + 4);
+        if (blk + I8_WAVES < b_end) {
+            load(blk + I8_WAVES);
         }
         tile<16, 16, int> D;
 #pragma unroll
@@ -3020,11 +3024,15 @@ static __global__ void __launch_bounds__(128) k_product_verify_i8(
         red[wave][16 * tok + row_c0 + l] = acc[l];
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < 256; i += 128) {
+    for (int i = threadIdx.x; i < 256; i += 32 * I8_WAVES) {
         const int t = i >> 4;
         const int row = 16 * row_tile + (i & 15);
         if (t < batch) {
-            const float v = red[0][i] + red[1][i] + red[2][i] + red[3][i];
+            float v = 0.0f;
+#pragma unroll
+            for (int w = 0; w < I8_WAVES; ++w) {
+                v += red[w][i];
+            }
             if (gridDim.y == 1) {
                 y[(int64_t) t * N + row] = v;
             } else {
@@ -3056,7 +3064,7 @@ static void launch_verify_i8(ggml_cuda_pool & pool, const uint32_t * codes, cons
     if (splits > 1) {
         CUDA_CHECK(cudaMemsetAsync(out, 0, (size_t) batch * N * sizeof(float), stream));
     }
-    k_product_verify_i8<BITS><<<dim3(row_tiles, splits, 1), 128, 0, stream>>>(codes, q.ptr, meta.ptr, out, K, N, batch);
+    k_product_verify_i8<BITS><<<dim3(row_tiles, splits, 1), 32 * I8_WAVES, 0, stream>>>(codes, q.ptr, meta.ptr, out, K, N, batch);
 }
 
 #define TRELLIS_HIP_MV_LAUNCH(BITS, COLS)                                                                  \
