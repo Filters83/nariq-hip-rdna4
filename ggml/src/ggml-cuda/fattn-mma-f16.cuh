@@ -187,6 +187,7 @@ static constexpr __host__ __device__ fattn_mma_config ggml_cuda_fattn_mma_get_co
     // the kernel uses 256 VGPRs and spills); 64 columns also load K/V in chunks of 64 to fit Q + K/V + mask into 64 KiB.
     // GQA 6, q4_0 K/V, 7 tokens: 246 -> 187 us at 32K; prompt batches 5-10% faster.
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 32, 256, 2,  64, 128, 128,  64, 1, false);
+    GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 48, 192, 2,  64, 128, 128,  64, 1, false); // GQA 6: 8 tokens x 6 heads
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(256, 256, 64, 256, 2,  64,  64,  64,  64, 1, false);
 
     GGML_CUDA_FATTN_MMA_CONFIG_CASE(320, 256, 32, 128, 2,  32, 160, 128, 128, 1, true);
@@ -1228,7 +1229,8 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         return;
     }
 
-    static_assert(nwarps * (cols_per_warp/ncols2) % ncols1 == 0, "bad nwarps");
+    // the warps split into groups of np per cols_per_warp columns; a column group may hold a fraction of a Q row (ncols2 = 6)
+    static_assert((nwarps * cols_per_warp) % ncols == 0, "bad nwarps");
 
     constexpr bool swz = ggml_cuda_fattn_mma_get_swizzled(DKQ, DV, ncols);
     constexpr int stride_tile_Q = DKQp/2 + 4;

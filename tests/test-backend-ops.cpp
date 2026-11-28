@@ -15083,6 +15083,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int nb : { 3, 7, 8 }) {
         test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, 32768, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}));
     }
+    // GQA 6 draft verification batches (48-column tile on RDNA4)
+    for (int nb : { 4, 5, 6 }) {
+        for (int kv : { 512, 4096, 32768 }) {
+            test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}));
+        }
+    }
     // Q4_0 KV read directly in prefill batches (RDNA4, GQA 6)
     for (int nb : { 9, 33, 64, 512 }) {
         for (int kv : { 1024, 32768 }) {

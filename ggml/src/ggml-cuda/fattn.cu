@@ -982,7 +982,8 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             if (dst->src[0]->ne[1] <= 4) {
                 ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 4, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
             } else if (dst->src[0]->ne[1] <= 8) {
-                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 8, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                // 8 tokens x the 6 heads of a KV head: 48 columns, none of them empty (the 8x8 tile had 64 for 42 used)
+                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 6, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
             } else {
                 // prefill: two of the six heads per tile, 32 queries (same 64 columns as above)
                 ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
