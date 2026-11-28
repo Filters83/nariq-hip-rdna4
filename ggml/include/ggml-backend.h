@@ -198,6 +198,8 @@ extern "C" {
 
     GGML_API bool                          ggml_backend_dev_supports_op(ggml_backend_dev_t device, const struct ggml_tensor * op);
     GGML_API bool                          ggml_backend_dev_supports_buft(ggml_backend_dev_t device, ggml_backend_buffer_type_t buft);
+    GGML_API bool                          ggml_backend_dev_supports_buft_for_op(ggml_backend_dev_t device,
+            ggml_backend_buffer_type_t buft, const struct ggml_tensor * op, int src_index);
     GGML_API bool                          ggml_backend_dev_offload_op(ggml_backend_dev_t device, const struct ggml_tensor * op);
 
     //

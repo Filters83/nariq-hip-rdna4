@@ -1612,6 +1612,12 @@ struct test_case {
                 }
             }
 
+            if (t1->op == GGML_OP_TRELLIS_GET_ROWS && strncmp(bn1, "ROCm", 4) == 0 &&
+                memcmp(f1.data(), f2.data(), f1.size() * sizeof(float)) != 0) {
+                printf("[%s] bitwise FP32 mismatch ", ggml_op_desc(t1));
+                ud->ok = false;
+            }
+
             double err = ud->tc->err(f1.data(), f2.data(), f1.size());
             if (err > ud->tc->max_err(ud->backend1)) {
                 printf("[%s] ERR = %.9f > %.9f ", ggml_op_desc(t1), err, ud->tc->max_err(ud->backend1));
@@ -12609,6 +12615,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_trellis_get_rows(type, k, 96, 7, cols, banded));
             }
         }
+    }
+
+    for (int64_t rows : {1, 7, 512}) {
+        test_cases.emplace_back(new test_trellis_get_rows(GGML_TYPE_TRL2, 5120, 248320, rows, {1, 128, 1}, false));
+        test_cases.emplace_back(new test_trellis_get_rows(GGML_TYPE_TRL2, 5120, 248320, rows, {1, 128, 1}, true));
     }
 
     for (int64_t t : {1, 8}) {
