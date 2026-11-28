@@ -1776,8 +1776,10 @@ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buff
 #ifdef GGML_USE_HIP
 static bool ggml_cuda_trellis_embed_device(int device) {
     static const bool enabled = [] {
+        // on by default: the coded embedding stays in pinned RAM (no VRAM) and the graph is not split around it;
+        // GGML_TRELLIS_HIP_EMBED=0 keeps the CPU gather
         const char * value = getenv("GGML_TRELLIS_HIP_EMBED");
-        return value != nullptr && strcmp(value, "1") == 0;
+        return value == nullptr || strcmp(value, "0") != 0;
     }();
     const auto & info = ggml_cuda_info().devices[device];
     return enabled && !ggml_cuda_pinned_memory_disabled() &&
