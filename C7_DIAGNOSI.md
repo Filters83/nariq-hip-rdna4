@@ -30,3 +30,46 @@ Punto 2 completato. Scheduler e backend di produzione invariati. Kernel di prodo
 - Prima di eseguire, fare preflight dei processi e della VRAM e acquisire gpu.lock.
 - Eseguire c2-results/c7-host-read.exe default <GGUF> 9794180576. Ripetere sostituendo default con mapped, con AMD HIP 10.2.0 del venv sul PATH della shell.
 - Log: c2-results/Codex_C7_build.log, c2-results/Codex_C7_probe_build.log, c2-results/Codex_C7_host_default.log, c2-results/Codex_C7_host_mapped.log.
+
+## Integrazione HIP RDNA4
+
+Unito nariq-hip a 197082504 nel merge 422fe03dd. Ricompilazione HIP riuscita. Il candidato 69f04c9e9 abilita TRELLIS_GET_ROWS con GGML_TRELLIS_HIP_EMBED=1. Senza variabile e con =0 resta attivo il ripiego CPU. I file del prototipo fc14ab1a1 restano sotto c2-results e il build di produzione non li usa.
+
+Il backend accetta ROCm_Host come input di questa sola operazione per tabella, scale e indici di banda. L'operazione non è offloadabile per euristica: se il buffer non è accessibile o la forma non è supportata, la tabella resta sulla CPU. Con mmap, il loader lascia il resto del modello sul percorso abituale e copia i 304,09 MiB della tabella e delle scale dalla mappa direttamente nel buffer host all'avvio. La bozza riusa la tabella già caricata dal modello principale. Il kernel legge le tile delle righe richieste, applica le trasformazioni in FP32 con l'ordine della CPU e conserva le righe già scritte dalle bande precedenti.
+
+### Correttezza e costo CPU
+
+- TRELLIS_GET_ROWS su ROCm0: 42/42 con confronto FP32 byte per byte, inclusi i sei casi TRL2 5120 x 248320, 1/7/512 righe con e senza bande. CTest test-backend-sched: 1/1, confermato sotto lock dopo una prima esecuzione del test scheduler senza lock.
+- test-trellis-model: base CPU per gli embedding e candidato HIP, stesso prompt, ubatch 7, teacher forcing e 36 vettori di logits identici byte per byte. SHA-256 a79f5f3ce4d987e029c51066dd8089dd0d1896a4024f85678b404d2d0baff162.
+- tools_bench, 8 richieste answer da 512 token e -tb 1: tempo CPU del processo 74,2 -> 69,2 s (-6,7%), tempo reale 87,3 -> 86,9 s. Stessi conteggi di accettazione dai log nelle 8 richieste (lo stdout li arrotonda a tre decimali).
+- Primo g1 esplorativo senza GPU_RESOURCE_CACHE_SIZE=0: VRAM dedicata 13,6520 -> 13,6525 GiB, condivisa 0,4275 -> 0,6854 GiB. Dato riportato per spiegare la verifica successiva con il profilo del riferimento.
+
+Log in spec/c2-results/Codex_C7_ops_1-bitwise.log, Codex_C7_sched_1.log, Codex_C7_logits_0.log, Codex_C7_logits_1.log e Codex_C7_tools_*.log. I primi binari locali riportavano nel metadato di versione il vecchio hash 638a9662b rimasto dalla configurazione CMake. Le build contenevano i sorgenti dopo il merge a 197082504, come attestano il registro di build e la prova dei grafi. Il pacchetto ricompilato e verificato da stage_hip_backend.ps1 espone invece 69f04c9e9.
+
+### Suite g1 del pacchetto per OpenClaw
+
+Stesso pacchetto 69f04c9e9 con C7 attivo e disattivo, GPU_RESOURCE_CACHE_SIZE=0, -tb 1, log -lv 4, 114688 di contesto, KV q4_0, DFlash2 a 6 token con rigetto e temperatura 0,8. Il ciclo nella tabella è predicted_ms / (draft_n / 6), calcolato dai JSON. La riga del runner che scrive "ciclo stimato" usa un divisore a 3 token e non è il dato confrontato qui.
+
+| Caso g1 | Riferimento 197082504, ms/ciclo | Ripiego CPU, ms/ciclo | C7 GPU, ms/ciclo | Accettati/proposti, entrambi |
+| --- | ---: | ---: | ---: | ---: |
+| Chat 42 | 50,40 | 51,95 | 51,98 | 273/658 |
+| Chat 173 | 48,30 | 50,79 | 50,50 | 271/668 |
+| 32K | 51,50 | 53,82 | 53,72 | 279/618 |
+
+Sullo stesso binario il tempo per ciclo è sostanzialmente pari. Sia il ripiego di questa sessione sia C7 sono sopra il riferimento storico. Il prefill di 32145 token è 33,62 -> 32,53 s nella coppia misurata. Velocità di generazione in t/s: 67,22 -> 67,19 / 67,73 -> 68,13 / 69,09 -> 69,23. Hash dei prompt, numero di token e conteggi di accettazione sono uguali.
+
+| Voce | Ripiego CPU | C7 GPU |
+| --- | ---: | ---: |
+| Split modello, prefill/generazione | 2/2 | 1/1 |
+| Split bozza, prefill/generazione | 2/2 | 1/1 |
+| Buffer host di calcolo, modello iniziale | 152,02 MiB | 132,02 MiB |
+| Buffer host di calcolo, bozza | 1,53 MiB | 0,28 MiB |
+| Buffer device dei pesi, modello | 9339,94 MiB | 9339,94 MiB |
+| Buffer device dei pesi, bozza | 1079,61 MiB | 1079,61 MiB |
+| Buffer device di calcolo, modello dopo prenotazione | 294,02 MiB | 294,03 MiB |
+| Picco dedicato g1 | 13,3717 GiB | 13,3722 GiB |
+| Picco condiviso g1 | 0,2656 GiB | 0,5430 GiB |
+
+La tabella resta in RAM. Windows attribuisce al processo 284,09 MiB in più di memoria GPU condivisa con C7 attivo, mentre il picco dedicato cambia di 0,51 MiB. Il budget condiviso di 0,27 GiB è superato. Il guadagno CPU è verificato, mentre il target sul tempo per ciclo rispetto a 197082504 resta aperto. C7 rimane sperimentale con attivazione esplicita. Il percorso CPU resta predefinito nel pacchetto.
+
+Pacchetto da 332 MB creato con stage_hip_backend.ps1 in D:/Progetti/openclaw/runtime/backends/llama.cpp-nariq-hip-win-x64-69f04c9e9. La selezione del backend OpenClaw è rimasta quella configurata. Log comparativi in c2-results/Codex_C7_g1_0-stage.log, Codex_C7_g1_1-stage.log e c2-results/c6-g1/g1-hip-n6-t0.8_c7_*stage.log.
