@@ -16454,6 +16454,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
 
+    // flash attention at the Qwen3.8-27B shape (head 256, GQA 6): draft verification and prompt batches over a long KV cache
+    for (ggml_type t : {GGML_TYPE_Q4_0, GGML_TYPE_F16}) {
+        for (int nb : {4, 7, 512}) {
+            for (int kv : {8192, 32768, 98304}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 4, {6, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, t, t, {0, 2, 1, 3}));
+            }
+        }
+    }
     return test_cases;
 }
 

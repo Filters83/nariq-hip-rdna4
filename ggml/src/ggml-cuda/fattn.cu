@@ -16,7 +16,7 @@ struct flash_attn_load_tile_impl<warp_size, nwarps, I, J, stride_tile, false, oo
     static __device__ __forceinline__ void load(
             const block_q4_0 * const __restrict__ KV, half2 * const __restrict__ tile,
             const int, const int stride_KV, const int first_row, const int valid_rows, const int32_t *) {
-        static_assert(J == 256, "unsupported Q4_0 tile width");
+        static_assert(J % QK4_0 == 0, "unsupported Q4_0 tile width");
         static_assert(stride_tile % 4 == 0, "16-byte shared stores need 16-byte aligned rows");
         // one thread per Q4_0 block: the scale is read once and the 32 values leave as four 16-byte shared stores
         constexpr int blocks_per_row = J/QK4_0;
