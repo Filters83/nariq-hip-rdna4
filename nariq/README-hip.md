@@ -45,6 +45,43 @@ The 48-column attention tile covers the six query heads per KV head for head siz
 | `GGML_TRELLIS_HIP_C6=0` | Use the preceding few-token Trellis verification kernel. |
 | `GGML_CUDA_FATTN_Q4_0_PREFILL_OFF=1` | Use generic flash attention for Q4_0 prefill. |
 | `GPU_RESOURCE_CACHE_SIZE=0` | Disable the HIP driver resource cache on Windows for the measured VRAM profile. |
+| `LLAMA_SERVER_PREFIX_CHECKPOINT=0` | Let newer checkpoints evict the one at the end of the system/tools prompt. |
+
+## Windows, RX 9070 (16 GB), NariQ 3.0bpw with the DFlash2 draft
+
+This branch (`nariq-hip`) is used day to day on Windows 11 with an RX 9070 (gfx1201). It is built with ROCm 10.2
+(TheRock wheels, Clang 24) and the HIP runtime of the Adrenalin 26.11.2 driver. Compared with the Linux numbers
+above, it adds:
+- INT8 matrix-core verification of 2-8 draft tokens, with split-K;
+- a 48-column flash-attention tile for the 7-token verify batch;
+- flash attention that reads the Q4_0 KV cache directly in prefill;
+- the coded embedding table read by the GPU from pinned host memory;
+- server checkpoint fixes for hybrid models.
+
+The task reports, in Italian, are in `nariq/hip-reports`.
+
+Server settings used, with a 112K context and the draft at 6 tokens:
+
+```bat
+set LLAMA_ARG_SPEC_DRAFT_SAMPLING=probabilistic
+set GPU_RESOURCE_CACHE_SIZE=0
+llama-server --model Qwen3.8-27B-NariQ-3.0bpw.gguf --device ROCm0 -ngl 99 --ctx-size 114688 --parallel 1 ^
+  --flash-attn on --cache-type-k q4_0 --cache-type-v q4_0 -b 512 -ub 512 -tb 1 --jinja --fit off ^
+  --spec-type draft-dflash --spec-draft-model Qwen3.8-27B-DFlash2-Q4_K_M.gguf --spec-draft-device ROCm0 ^
+  --spec-draft-ngl 99 --spec-draft-type-k q4_0 --spec-draft-type-v q4_0 --spec-draft-n-max 6 --spec-draft-temp 0.8 -bs
+```
+
+Measured on 28/11/2026: a 384-token generation (seeds 42 and 173), then the same after a 32145-token prompt.
+
+| Case | Result |
+| --- | ---: |
+| Chat, generation | 71.1 / 71.6 tokens/s (cycle 49.1 / 48.0 ms) |
+| After 32K, generation | 72.9 tokens/s (cycle 51.0 ms) |
+| 32K prompt | 31.0 s |
+| VRAM | 13.37 GiB dedicated, plus 0.54 GiB shared (the pinned embedding table) |
+
+On Windows, a machine that has been up for days can start placing part of the server in shared memory even when
+VRAM is free. A reboot fixes it; compare the "Shared GPU memory" counter of `llama-server` with the line above.
 
 ## Checks
 

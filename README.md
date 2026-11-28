@@ -1,5 +1,10 @@
 # nari-llama.cpp
 
+> **Unofficial fork, not affiliated with Nari Labs.** This repository carries the `nariq-hip` branch, which runs
+> NariQ on AMD RDNA4 GPUs with HIP/ROCm on Windows, with the DFlash2 draft. It is rebased on recent llama.cpp master.
+> See [nariq/README-hip.md](nariq/README-hip.md) for the build, the settings and the measurements on an RX 9070.
+> The text below is the original Nari Labs README.
+
 The Nari Labs fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs the NariQ trellis-coded
 [Qwen3.8-27B GGUFs](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF) at 3.0, 2.5 and 2.0 bits per weight.
 Stock llama.cpp, Ollama and LM Studio cannot load these files yet. Based on upstream b12431 (`a946eb5`).
