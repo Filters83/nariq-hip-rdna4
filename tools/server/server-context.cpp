@@ -2692,9 +2692,30 @@ private:
         return true;
     }
 
+    int32_t prompt_prefix_checkpoint(const server_slot & slot) const {
+        static const bool enabled = [] {
+            const char * value = getenv("LLAMA_SERVER_PREFIX_CHECKPOINT");
+            return value == nullptr || strcmp(value, "0") != 0;
+        }();
+        if (!enabled || params_base.n_ctx_checkpoints < 2 || !slot.task) {
+            return -1;
+        }
+
+        // The system prompt and tool template end before the first user message.
+        bool has_system = false;
+        for (const auto & span : slot.task->params.message_spans.spans) {
+            if (span.role == COMMON_CHAT_ROLE_USER) {
+                return has_system && span.pos > 0 ? (int32_t) span.pos : -1;
+            }
+            has_system |= span.role == COMMON_CHAT_ROLE_SYSTEM;
+        }
+        return -1;
+    }
+
     // n_tokens_cur: the number of tokens added to the batch for the current slot
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
+        const int32_t prefix_pos = prompt_prefix_checkpoint(slot);
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
@@ -2704,7 +2725,8 @@ private:
                 slot.prompt.checkpoints.size() + 1 >= (size_t) params_base.n_ctx_checkpoints &&
                 it != slot.prompt.checkpoints.end(); ) {
             const auto & cur = **it;
-            if (cur.id_task != id_task && last >= 0 && cur.n_tokens <= last + params_base.checkpoint_min_step) {
+            if (cur.n_tokens != prefix_pos && cur.id_task != id_task && last >= 0 &&
+                    cur.n_tokens <= last + params_base.checkpoint_min_step) {
                 SLT_TRC(slot, "erasing context checkpoint too close to an earlier one (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                         cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
@@ -2718,12 +2740,16 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
-
+            auto victim = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(),
+                [prefix_pos](const auto & checkpoint) { return checkpoint->n_tokens != prefix_pos; });
+            if (victim == slot.prompt.checkpoints.end()) {
+                victim = slot.prompt.checkpoints.begin();
+            }
+            const auto & cur = **victim;
             SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(victim);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -4416,6 +4442,7 @@ private:
 
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
+                    const int32_t prefix_pos = prompt_prefix_checkpoint(slot);
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
@@ -4466,7 +4493,8 @@ private:
                             const auto pos = slot.prompt.n_tokens();
                             const auto & checkpoints = slot.prompt.checkpoints;
 
-                            if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
+                            if (pos == prefix_pos || pos == last_user_pos || checkpoints.empty() ||
+                                    pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
                                 break;
                             }
                         }
@@ -4502,6 +4530,7 @@ private:
 
                     const bool is_user_start = spans.is_user_start(n_tokens_start);
                     const bool is_last_user_message = n_tokens_start == last_user_pos;
+                    const bool is_fixed_prefix = n_tokens_start == prefix_pos;
 
                     // entire prompt has been processed
                     if (slot.prompt.n_tokens() == slot.task->n_tokens()) {
@@ -4541,10 +4570,10 @@ private:
                     // do not checkpoint after mtmd chunks
                     do_checkpoint = do_checkpoint && !has_mtmd;
 
-                    // no need to create checkpoints that are too close together, unless it's the last user message
+                    // Keep space between checkpoints except at the fixed prefix and near the end.
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_fixed_prefix || is_last_user_message || near_prompt_end ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
@@ -4896,6 +4925,11 @@ private:
 
             GGML_ASSERT(n_draft > 0);
 
+            // Recurrent snapshots only cover batches up to the configured rollback window.
+            const bool use_ckpt_tgt =
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
@@ -4927,11 +4961,6 @@ private:
                 GGML_ASSERT(accepted.size() >= 1);
 
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
-
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
-                const bool use_ckpt_tgt =
-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
 
                 // check for partial draft acceptance
                 if (n_rollback > 0) {
@@ -5001,8 +5030,6 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
-
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
 
@@ -5018,6 +5045,13 @@ private:
                 slot.stats.n_gen += 1;
 
                 if (!process_token(result, slot)) {
+                    if (!use_ckpt_tgt && ctx_dft_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_FULL && i + 1 < ids.size()) {
+                        // The stop token and the rest of this batch have not been consumed.
+                        const size_t unused = ids.size() - 1 - i;
+                        slot.prompt.tokens.keep_first(slot.prompt.n_tokens() - unused);
+                        SLT_DBG(slot, "trimmed %zu cached draft tokens after stop\n", unused);
+                    }
+                    slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
                     slot.print_timings();
                     send_final_response(slot);
                     slot.release();
@@ -5025,7 +5059,7 @@ private:
                     return;
                 }
             }
-
+            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
             slot.print_timings_tg();
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
