@@ -1201,15 +1201,22 @@ static bool weight_buft_supported(const llama_hparams & hparams, ggml_tensor * w
 
 // find the first buffer type in the list that can use the tensor
 static ggml_backend_buffer_type_t select_weight_buft(const llama_hparams & hparams, ggml_tensor * tensor, ggml_op op, const buft_list_t * buft_list) {
+    // The band index uses the same pinned buffer as the coded embedding on supporting devices.
+    const bool embed_gather = op == GGML_OP_GET_ROWS && strcmp(tensor->name, "token_embd.vocab_gather") == 0;
     // trellis fork: a coded weight's side tensors (<w>.trellis_s16 / pre / post / pin / pout) go where the weight goes,
     // so they are placed by the same probe, on a stand-in coded weight
-    if (!ggml_is_trellis_type(tensor->type) && strstr(tensor->name, ".trellis_") != nullptr &&
+    if (!ggml_is_trellis_type(tensor->type) && (embed_gather || strstr(tensor->name, ".trellis_") != nullptr) &&
             (op == GGML_OP_MUL_MAT || op == GGML_OP_GET_ROWS)) {
         ggml_init_params params = { ggml_tensor_overhead(), NULL, true };
         ggml_context_ptr ctx { ggml_init(params) };
         ggml_tensor * probe = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_TRL2, 256, 256);
         ggml_set_name(probe, tensor->name);
-        return select_weight_buft(hparams, probe, op, buft_list);
+        auto * buft = select_weight_buft(hparams, probe, op, buft_list);
+        if (!embed_gather || (buft && ggml_backend_buft_get_device(buft) &&
+                buft == ggml_backend_dev_host_buffer_type(ggml_backend_buft_get_device(buft)))) {
+            return buft;
+        }
+        // Preserve the original placement if the backend cannot use a pinned gather index.
     }
     // trellis fork: a banded lm_head's output.vocab_gather is an index vector read by get_rows: placing it by MUL_MAT
     // support would put it in host memory and split the graph after the logits (the sides took the branch above)
@@ -1436,9 +1443,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             }
         }
 
-        // avoid using a host buffer when using mmap
+        // Coded embeddings can use a pinned host allocation even when other weights use mmap.
+        struct ggml_tensor embed_op = {};
+        embed_op.op = GGML_OP_TRELLIS_GET_ROWS;
         auto * buft_dev = ggml_backend_buft_get_device(buft);
-        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev)) {
+        if (use_mmap && buft_dev && buft == ggml_backend_dev_host_buffer_type(buft_dev) &&
+                !(tn_tensor == LLM_TENSOR_TOKEN_EMBD &&
+                  (ggml_is_trellis_type(t_meta->type) || strstr(t_meta->name, ".trellis_") != nullptr ||
+                   strcmp(t_meta->name, "token_embd.vocab_gather") == 0) &&
+                  ggml_backend_dev_supports_buft_for_op(buft_dev, buft, &embed_op, 0))) {
             auto * cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             if (!cpu_dev) {
                 throw std::runtime_error("no CPU backend found");

@@ -559,6 +559,7 @@ void ggml_cuda_op_trellis_mlp_chain(ggml_backend_cuda_context & ctx, ggml_tensor
 
 // trellis fork: HIP has its own kernels (scalar GEMV decode, WMMA prefill; no libtrellis)
 #include "trellis-hip.cuh"
+#include "trellis-embed-impl.cuh"
 
 #else
 

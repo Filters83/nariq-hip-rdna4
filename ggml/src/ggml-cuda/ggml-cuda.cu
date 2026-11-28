@@ -31,6 +31,9 @@
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/trellis.cuh"
+#ifdef GGML_USE_HIP
+#include "ggml-cuda/trellis-embed.cuh"
+#endif
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
@@ -1769,6 +1772,25 @@ static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buff
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
+
+#ifdef GGML_USE_HIP
+static bool ggml_cuda_trellis_embed_device(int device) {
+    static const bool enabled = [] {
+        const char * value = getenv("GGML_TRELLIS_HIP_EMBED");
+        return value != nullptr && strcmp(value, "1") == 0;
+    }();
+    const auto & info = ggml_cuda_info().devices[device];
+    return enabled && !ggml_cuda_pinned_memory_disabled() &&
+           GGML_CUDA_CC_IS_RDNA4(info.cc) && info.warp_size == 32;
+}
+
+static bool ggml_cuda_trellis_embed_host_input(const ggml_tensor * op, int src_index,
+        ggml_backend_buffer_type_t buft, int device) {
+    return op->op == GGML_OP_TRELLIS_GET_ROWS && (src_index == 0 || (src_index >= 2 && src_index <= 5)) &&
+           ggml_backend_buft_is_cuda_host(buft) && ggml_cuda_trellis_embed_device(device);
+}
+#endif
+
 static void * ggml_cuda_host_malloc(size_t size) {
     if (ggml_cuda_pinned_memory_disabled()) {
         return nullptr;
@@ -2619,6 +2641,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TRELLIS:
             ggml_cuda_op_trellis(ctx, dst);
             break;
+#ifdef GGML_USE_HIP
+        case GGML_OP_TRELLIS_GET_ROWS:
+            ggml_cuda_op_trellis_embed(ctx, dst);
+            break;
+#endif
         case GGML_OP_GLU:
             switch (ggml_get_glu_op(dst)) {
                 case GGML_GLU_OP_REGLU:
@@ -3362,8 +3389,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 for (int j = 0; j < GGML_MAX_SRC; j++) {
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
-                        assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
-                               (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
+                        const auto buft = node->src[j]->buffer->buft;
+#ifdef GGML_USE_HIP
+                        if (ggml_cuda_trellis_embed_host_input(node, j, buft, cuda_ctx->device)) {
+                            continue;
+                        }
+#endif
+                        assert(buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                               (integrated && ggml_backend_buft_is_cuda_host(buft)));
                     }
                 }
 #else
@@ -4144,7 +4177,20 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                    ggml_cuda_info().devices[dev_ctx->device].cc >= GGML_CUDA_CC_AMPERE &&
                    ggml_cuda_info().devices[dev_ctx->device].warp_size == 32;
         case GGML_OP_TRELLIS_GET_ROWS:
-            return false; // trellis fork: the coded embedding stays in host memory (CPU op)
+#ifdef GGML_USE_HIP
+            if (ggml_cuda_trellis_embed_device(dev_ctx->device)) {
+                for (const ggml_tensor * rows = op; rows && rows->op == GGML_OP_TRELLIS_GET_ROWS; rows = rows->src[6]) {
+                    const auto * w = rows->src[0];
+                    if (!ggml_cuda_trellis_embed_supported(rows) ||
+                        (w->buffer && !ggml_backend_buft_is_cuda_host(w->buffer->buft) &&
+                         w->buffer->buft != ggml_backend_cuda_buffer_type(dev_ctx->device))) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+#endif
+            return false;
         case GGML_OP_MUL_MAT:
         case GGML_OP_MUL_MAT_ID:
             {
@@ -4619,6 +4665,9 @@ static int64_t get_op_batch_size(const ggml_tensor * op) {
 static bool ggml_backend_cuda_device_offload_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
+    if (op->op == GGML_OP_TRELLIS_GET_ROWS) {
+        return false;
+    }
     return get_op_batch_size(op) >= dev_ctx->op_offload_min_batch_size;
 }
 
@@ -4759,6 +4808,14 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
     GGML_UNUSED(reg);
 }
 
+#ifdef GGML_USE_HIP
+static bool ggml_cuda_supports_buft_for_op(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft,
+        const ggml_tensor * op, int src_index) {
+    const auto * ctx = (const ggml_backend_cuda_device_context *) dev->context;
+    return ggml_cuda_trellis_embed_host_input(op, src_index, buft, ctx->device);
+}
+#endif
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -4781,6 +4838,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_unregister_host_buffer;
     }
+#ifdef GGML_USE_HIP
+    if (strcmp(name, "ggml_backend_dev_supports_buft_for_op") == 0) {
+        return (void *) ggml_cuda_supports_buft_for_op;
+    }
+#endif
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
