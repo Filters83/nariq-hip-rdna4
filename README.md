@@ -1,9 +1,246 @@
-# nari-llama.cpp
+# NariQ HIP for RDNA4 on Windows
 
-> **Unofficial fork, not affiliated with Nari Labs.** This repository carries the `nariq-hip` branch, which runs
-> NariQ on AMD RDNA4 GPUs with HIP/ROCm on Windows, with the DFlash2 draft. It is rebased on recent llama.cpp master.
-> See [nariq/README-hip.md](nariq/README-hip.md) for the build, the settings and the measurements on an RX 9070.
-> The text below is the original Nari Labs README.
+> **Unofficial fork, not affiliated with Nari Labs.** This is a derivative of
+> **[nari-llama.cpp](https://github.com/nari-labs/nari-llama.cpp)**, the Nari Labs fork of llama.cpp that runs their
+> NariQ trellis-coded GGUFs. All the NariQ format support comes from there. This fork adds work for AMD RDNA4 GPUs
+> on **Windows** with HIP/ROCm, plus DFlash2 speculative decoding. The original Nari Labs README is kept at the end of
+> this page.
+
+## Target model
+
+**[nari-labs/Qwen3.8-27B-NariQ-GGUF](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF)**, the NariQ
+Qwen3.8-27B GGUFs. All tests and numbers on this page use **`Qwen3.8-27B-NariQ-3.0bpw.gguf` (3.0 bits per weight)**,
+together with the vision projector and the DFlash2 draft (see [Models](#models-gguf)). The 2.5 and 2.0bpw files use the
+same code but were not measured.
+
+Stock llama.cpp (ggml-org master) cannot load NariQ files. So the reference for the comparison below is
+nari-llama.cpp itself, not ggml-org master.
+
+## Where it starts from
+
+1. **nari-llama.cpp branch `nariq/b12431`:** the NariQ release `b12431-nariv0`, on upstream llama.cpp b12431.
+2. **The RDNA4 HIP port** of [nari-llama.cpp PR #8](https://github.com/nari-labs/nari-llama.cpp/pull/8)
+   (`057395dec`, 25/11/2026). It runs the Trellis products on gfx12 WMMA on Linux, without the speculative draft.
+3. **Merged with ggml-org llama.cpp master of 28/11/2026** (`ec3dac264`). This brings the recent llama.cpp server,
+   DFlash/DSpark speculative decoding and the HIP improvements.
+4. **The RDNA4/Windows work listed in [What was changed](#what-was-changed)**, on branch `nariq-hip` of this
+   repository (`e003768ba`, build 12914).
+
+## Test system
+
+| Part | Detail |
+|---|---|
+| GPU | AMD Radeon RX 9070, 16 GB (gfx1201, RDNA4) |
+| Driver | AMD Adrenalin 26.11.2 (32.0.32029.2010), HIP runtime from the driver |
+| ROCm libraries | ROCm 10.2 (TheRock wheels), Clang 24 |
+| CPU | AMD Ryzen 7 5800X (8 cores) |
+| RAM | 32 GB DDR4-3600 |
+| Motherboard | ASUS ROG STRIX B550-F GAMING |
+| OS | Windows 11 Pro (build 26200) |
+
+## Release
+
+The Releases have a ready-to-run Windows build, `llama.cpp-nariq-hip-win-x64-e003768ba`. It contains:
+- `llama-server` and the ROCm 10.2 math libraries;
+- the launcher `run-nariq-hip-server.cmd`.
+
+To build it yourself instead, see [Building from source](#building-from-source-windows).
+
+The build is used day to day by one local user with long contexts (112K tokens) and tool calls, as the backend of an
+OpenClaw-based assistant.
+
+## Performance on the RX 9070 (16 GB)
+
+Model: `Qwen3.8-27B-NariQ-3.0bpw.gguf`, KV cache q4_0, flash attention on. With the draft, DFlash2 proposes 6 tokens
+per step. All columns were measured on the [test system](#test-system) above:
+- **nari-llama.cpp HIP:** the HIP build of the nari-llama.cpp RDNA4 port,
+  [PR #8](https://github.com/nari-labs/nari-llama.cpp/pull/8) (`057395dec`), measured on 27/11/2026.
+- **Vulkan fork:** my earlier Vulkan build of nari-llama.cpp for the same card (`8d94a9c7f`, branch
+  [nariq-vulkan-rdna4](https://github.com/Filters83/rx7900-xtx/tree/nariq-vulkan-rdna4)).
+- **This build:** `e003768ba`, measured on 28/11/2026.
+
+**Prompt reading and single-token generation** (`llama-bench`, tokens/s):
+
+| Test | nari-llama.cpp HIP | Vulkan fork | **This build** |
+|---|---:|---:|---:|
+| Prompt 512 tokens, empty context | 1230 | 1213 | **1243** |
+| Prompt 4096 tokens, empty context | – | – | **1223** |
+| Prompt 512 tokens after 32K | 811 | 822 | **947** |
+| Prompt 4096 tokens after 32K | – | – | **928** |
+| Draft verify batch (7 tokens) | 70 | 169 | **162** |
+| Generation without draft, empty context | 31.8 | 30.1 | **32.0** |
+| Generation without draft, after 32K | 27.8 | 28.7 | **28.1** |
+
+**Server with the DFlash2 draft** (`llama-server`, 112K context, 384 generated tokens):
+
+| Test | nari-llama.cpp HIP | Vulkan fork | **This build** |
+|---|---:|---:|---:|
+| Chat, seed 42 | no DFlash2 draft in that build | 71.5 t/s | **70.8 t/s** |
+| Chat, seed 173 | – | 66.9 t/s | **72.0 t/s** |
+| After a 32,145-token prompt | – | 66.3 t/s | **73.2 t/s** |
+| Time for one draft-and-verify step (chat / after 32K) | – | – | **48-49 / 51 ms** |
+| Reading the 32,145-token prompt | – | – | **30.9 s (1041 t/s)** |
+| Answers in a chat with tools (6 seeds) | – | – | **65.8 t/s** |
+| Tool-call replies (6 seeds) | – | – | **118 t/s**, correct call every time |
+| VRAM (dedicated + shared) | – | ~14.0 + 0.15 GB | **13.37 + 0.54 GB** |
+
+About 41-45% of the draft tokens are accepted. The 0.54 GB of shared memory is by design: the coded embedding table
+stays in pinned RAM.
+
+## What was changed
+
+All changes target gfx1201 (RDNA4, wave32) on HIP. Other GPUs and backends keep the upstream paths.
+
+1. **INT8 verification of the draft.** The 2-8 tokens that DFlash2 proposes are checked by a Trellis product on INT8
+   matrix cores (`v_wmma_i32_16x16x16_iu8`), with split-K sized to fill the GPU. The FP32 path of nari-llama.cpp
+   was 2.4× slower than Vulkan here; it is now on par.
+2. **Flash attention for the verify batch.** A tile of 48 columns covers 8 tokens × the 6 query heads of each KV
+   head (GQA 6, head 256). The previous tile had 64 columns, of which only 42 were used. Q is kept in shared memory.
+   Each verify step at 32K went from 246 to 173 µs.
+3. **Flash attention reading the Q4_0 KV cache directly in prefill.** This avoids the F16 copy of the whole cache:
+   448 MiB of VRAM at 112K. It covers GQA 6 with head 256, and short batches with other even GQA ratios and with
+   heads 64/128.
+4. **Coded embeddings read by the GPU from pinned host memory.** The 304 MiB token table is not copied to VRAM. Each
+   graph stays in one piece instead of a CPU part and a GPU part.
+5. **Server cache for hybrid models (Qwen3.8 has recurrent layers):**
+   - the checkpoint at the end of the system/tools prompt is kept, so editing an early message no longer re-reads the
+     whole conversation;
+   - draft tokens accepted after a stop string are dropped from the cache (adapted from
+     [ggml-org/llama.cpp#32771](https://github.com/ggml-org/llama.cpp/pull/32771)).
+6. **Upstream:**
+   - few-row MMQ with WMMA for RDNA4 ([#32224](https://github.com/ggml-org/llama.cpp/pull/32224));
+   - recurrent state read without copies ([#30139](https://github.com/ggml-org/llama.cpp/pull/30139));
+   - the full master merge. On gfx120x, the merge keeps the previous FP32 warp-reduction order, so the logits match
+     the validated build bit for bit.
+7. **Windows runtime:**
+   - `GPU_RESOURCE_CACHE_SIZE=0` stops the HIP runtime from keeping freed buffers, about 0.7 GB of VRAM;
+   - `-tb 1` stops the batch threads from spinning on the CPU.
+
+Tried and left out, with the reasons in `nariq/hip-reports`:
+- INT8 activations for the prompt product, rejected because the logits were outside the quality limits;
+- the DSpark draft, 15-29% slower than DFlash2 and +0.7 GB of VRAM;
+- wider flash-attention tiles, which were slower for some shapes.
+
+Every change passed `test-backend-ops` on ROCm0: TRELLIS 392/392, FLASH_ATTN_EXT 5141/5141, MUL_MAT 2815/2815,
+GET_ROWS 239/239, TRELLIS_GET_ROWS 42/42.
+
+## Requirements
+
+- Windows 10/11 x64. Tested on Windows 11 Pro.
+- AMD Radeon RX 9070 / 9070 XT (gfx1201) with 16 GB. Other RDNA4 cards may work but are untested; RDNA3 and older are
+  not supported by this build.
+- An AMD Adrenalin driver that ships the HIP runtime (`amdhip64_7.dll` in System32). Tested with 26.11.2. No ROCm
+  install is needed: the release folder contains hipBLAS, rocBLAS, hipBLASLt and rocSOLVER from ROCm 10.2.
+- About 14 GB of free VRAM for the 112K context, and 16 GB+ of system RAM. Close GPU-heavy apps (browsers with
+  hardware acceleration, video players, other AI tools) before starting.
+
+## Models (GGUF)
+
+| File | Size | Source |
+|---|---:|---|
+| `Qwen3.8-27B-NariQ-3.0bpw.gguf` | 9.4 GB | [nari-labs/Qwen3.8-27B-NariQ-GGUF](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF) |
+| `Qwen3.8-27B-NariQ-mmproj-BF16.gguf` (vision, optional) | 0.9 GB | [nari-labs/Qwen3.8-27B-NariQ-GGUF](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF) |
+| `Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (draft, optional) | 1.1 GB | Q4_K_M GGUF of [incoai/Qwen3.8-27B-DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
+
+Only the 3.0bpw model was tested. The 2.5 and 2.0bpw files should load but have not been measured.
+
+## Setup
+
+1. Download the zip from the Releases and extract it, for example to `C:\nariq`.
+2. Create a `models` folder inside it and put the GGUF files there with the names above.
+3. Run `run-nariq-hip-server.cmd`. After about 10 seconds the chat page and the OpenAI-compatible API are at
+   http://127.0.0.1:8080.
+
+The launcher accepts these variables, set before running it:
+
+| Variable | Default |
+|---|---|
+| `MODEL` | `models\Qwen3.8-27B-NariQ-3.0bpw.gguf` |
+| `DRAFT` | `models\Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (skipped if missing) |
+| `MMPROJ` | `models\Qwen3.8-27B-NariQ-mmproj-BF16.gguf` (skipped if missing) |
+| `CTX` | `114688` (112K tokens) |
+
+Extra arguments are passed to `llama-server`, for example `run-nariq-hip-server.cmd --port 8081`.
+
+What the launcher runs:
+
+```bat
+set LLAMA_ARG_SPEC_DRAFT_SAMPLING=probabilistic
+set GPU_RESOURCE_CACHE_SIZE=0
+llama-server --model models\Qwen3.8-27B-NariQ-3.0bpw.gguf --mmproj models\Qwen3.8-27B-NariQ-mmproj-BF16.gguf ^
+  --no-mmproj-offload --device ROCm0 --n-gpu-layers 99 --ctx-size 114688 --parallel 1 ^
+  --flash-attn on --cache-type-k q4_0 --cache-type-v q4_0 --batch-size 512 --ubatch-size 512 -tb 1 ^
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --repeat-penalty 1 --jinja --reasoning-effort medium ^
+  --cache-ram 4096 --ctx-checkpoints 12 --fit off ^
+  --spec-type draft-dflash --spec-draft-model models\Qwen3.8-27B-DFlash2-Q4_K_M.gguf --spec-draft-device ROCm0 ^
+  --spec-draft-ngl 99 --spec-draft-type-k q4_0 --spec-draft-type-v q4_0 --spec-draft-n-max 6 --spec-draft-temp 0.8 -bs ^
+  --host 127.0.0.1 --port 8080
+```
+
+Notes:
+- `LLAMA_ARG_SPEC_DRAFT_SAMPLING=probabilistic` turns on rejection sampling. The output follows the model's own
+  distribution, and the draft runs at temperature 0.8.
+- The vision projector runs on the CPU (`--no-mmproj-offload`) to save VRAM.
+- A longer draft (7-8 tokens) gave only 1-2% more and uses more VRAM.
+- Fallback switches for each change are listed in [nariq/README-hip.md](nariq/README-hip.md), for example
+  `GGML_TRELLIS_HIP_EMBED=0` and `LLAMA_SERVER_PREFIX_CHECKPOINT=0`.
+
+## Known issues
+
+- On Windows, after a few days of uptime the driver can start putting part of the server in shared memory even with
+  VRAM free. Every build then slows down by 5-45%. In Task Manager, the "Shared GPU memory" of `llama-server` goes
+  well above 0.54 GB. A reboot fixes it.
+- Only one slot (`--parallel 1`) and one GPU have been tested.
+
+## Building from source (Windows)
+
+This is for building the same server as the release zip yourself.
+
+**Requirements:**
+- Visual Studio 2026 (Community is fine) with the "Desktop development with C++" workload, which includes CMake and
+  Ninja;
+- Git and Python 3.12;
+- the AMD Adrenalin driver, for the HIP runtime used when the server runs.
+
+**1. ROCm SDK.** Install the ROCm 10.2 Python wheels for gfx1201 from
+[TheRock](https://github.com/ROCm/TheRock) into a venv. They provide Clang 24, the HIP headers and the math
+libraries. Follow TheRock's Windows instructions with the gfx120X package index. The packages used here, all version
+10.2.0, are `rocm`, `rocm-sdk-core`, `rocm-sdk-devel`, `rocm-sdk-libraries` and `rocm-sdk-device-gfx1201`. The steps
+below assume the venv is in `C:\rocm-venv`.
+
+**2. Source:**
+
+```bat
+git clone -b nariq-hip https://github.com/Filters83/nariq-hip-rdna4.git
+cd nariq-hip-rdna4
+```
+
+**3. Build** from an "x64 Native Tools Command Prompt for VS":
+
+```bat
+set "ROCM_ROOT=C:\rocm-venv\Lib\site-packages\_rocm_sdk_devel"
+set "HIP_PATH=%ROCM_ROOT%"
+set "PATH=%ROCM_ROOT%\lib\llvm\bin;%ROCM_ROOT%\bin;%PATH%"
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DGPU_TARGETS=gfx1201 ^
+  -DCMAKE_C_COMPILER="%ROCM_ROOT%/lib/llvm/bin/clang.exe" -DCMAKE_CXX_COMPILER="%ROCM_ROOT%/lib/llvm/bin/clang++.exe"
+cmake --build build-hip --target llama-server
+```
+
+Add `test-backend-ops` to the targets for the kernel tests:
+`build-hip\bin\test-backend-ops test -b ROCm0 -o TRELLIS`.
+
+**4. Package.** Put these in one folder, next to `nariq\run-nariq-hip-server.cmd`:
+- from `build-hip\bin`: `llama-server.exe`, `llama-server-impl.dll`, `llama-common.dll`, `llama.dll`, `mtmd.dll`,
+  `ggml.dll`, `ggml-base.dll`, `ggml-cpu.dll`, `ggml-hip.dll`;
+- from `C:\rocm-venv\Lib\site-packages\_rocm_sdk_libraries\bin`: `hipblas.dll`, `rocblas.dll`, `libhipblaslt.dll`,
+  `libtensilelite-host.dll`, `origami.dll`, `rocsolver.dll`, and the folders `rocblas\library` and
+  `hipblaslt\library` (with the same sub-paths).
+
+The HIP runtime itself (`amdhip64_7.dll`) is not copied: it comes from the driver.
+
+---
+
+# nari-llama.cpp (original README)
 
 The Nari Labs fork of [llama.cpp](https://github.com/ggml-org/llama.cpp) that runs the NariQ trellis-coded
 [Qwen3.8-27B GGUFs](https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF) at 3.0, 2.5 and 2.0 bits per weight.
