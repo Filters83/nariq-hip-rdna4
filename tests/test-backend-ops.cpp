@@ -12567,6 +12567,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_get_rows(GGML_TYPE_F16, n, 8, 5, 3, 2, false, true, 4));
     }
 
+    for (ggml_type type : {GGML_TYPE_TRL3, GGML_TYPE_TRL4}) {
+        for (int64_t t : {2, 6, 8}) {
+            test_cases.emplace_back(new test_trellis(type, 5120, 17408, t, {1, 1024, 1}, {1, 128, 1}));
+            test_cases.emplace_back(new test_trellis(type, 17408, 5120, t, {1, 128, 1}, {1, 1024, 1}));
+        }
+    }
+
     for (int bits = 1; bits <= 6; ++bits) {
         const ggml_type type = (ggml_type) (GGML_TYPE_TRL1 + bits - 1);
         for (bool gather : {false, true}) {
@@ -15793,24 +15800,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_Q4_0));
 
-    // Trellis products at the Qwen3.8-27B NariQ FFN shape (5120 -> 17408, Hadamard blocks of 128 in and 1024 out)
-    // for decode, speculative verify and a small batch
-    for (ggml_type type : {GGML_TYPE_TRL3, GGML_TYPE_TRL4}) {
-        for (int64_t t : {1, 2, 3, 4, 5, 6, 8, 16}) {
+    for (int64_t t : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
+        for (ggml_type type : {GGML_TYPE_TRL3, GGML_TYPE_TRL4}) {
             test_cases.emplace_back(new test_trellis(type, 5120, 17408, t, {1, 1024, 1}, {1, 128, 1}));
-            if (t == 1 || t == 4 || t == 6) {
-                test_cases.emplace_back(new test_trellis(type, 17408, 5120, t, {1, 128, 1}, {1, 1024, 1}));
-            }
+            test_cases.emplace_back(new test_trellis(type, 17408, 5120, t, {1, 128, 1}, {1, 1024, 1}));
         }
-    }
-    // prompt batch (trellis_mm_big.comp in the Vulkan path)
-    test_cases.emplace_back(new test_trellis(GGML_TYPE_TRL3, 5120, 17408, 512, {1, 1024, 1}, {1, 128, 1}));
-    test_cases.emplace_back(new test_trellis(GGML_TYPE_TRL3, 17408, 5120, 512, {1, 128, 1}, {1, 1024, 1}));
-    // the 48-row delta-net projections and one band of the output head (5120 -> 15488)
-    for (int64_t t : {1, 4}) {
         test_cases.emplace_back(new test_trellis(GGML_TYPE_TRL5, 5120, 48, t, {0, 0, 1}, {1, 128, 1}));
         test_cases.emplace_back(new test_trellis(GGML_TYPE_TRL2, 5120, 15488, t, {1, 128, 1}, {1, 128, 1}));
     }
+    test_cases.emplace_back(new test_trellis(GGML_TYPE_TRL3, 5120, 17408, 512, {1, 1024, 1}, {1, 128, 1}));
+    test_cases.emplace_back(new test_trellis(GGML_TYPE_TRL3, 17408, 5120, 512, {1, 128, 1}, {1, 1024, 1}));
 
     // SWIGLU at a 27B-class FFN width, fused [gate|up] vs split operands
     // note: same bytes either way, so a backend that indexes them differently shows it here
