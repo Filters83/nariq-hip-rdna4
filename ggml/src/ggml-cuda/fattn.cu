@@ -262,6 +262,7 @@ static void ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1(ggml_backend_cuda_con
 
 static bool ggml_cuda_fattn_use_rdna4_wmma_gqa6(
         int cc, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, int gqa_ratio, int64_t n_kv) {
+    // The 48-column tile maps exactly six heads and keeps the Q-stride of the head-256 kernel.
     return GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc) && gqa_ratio == 6 &&
         Q->ne[0] == 256 && Q->ne[1] >= 3 && Q->ne[1] <= 8 && Q->ne[3] == 1 && n_kv >= 8192 &&
         K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0;
@@ -272,8 +273,12 @@ static bool ggml_cuda_fattn_use_rdna4_wmma_gqa6(
 // would otherwise reserve for the full context (448 MiB for Qwen3.8-27B at 112K).
 static bool ggml_cuda_fattn_use_rdna4_q4_0_prefill(
         int cc, const ggml_tensor * Q, const ggml_tensor * K, const ggml_tensor * V, int gqa_ratio) {
-    return GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc) && gqa_ratio == 6 &&
-        Q->ne[0] == 256 && V->ne[0] == 256 && Q->ne[1] > 8 && Q->ne[3] == 1 &&
+    const bool existing = gqa_ratio == 6 && Q->ne[0] == 256;
+    // A two-head tile pays for repeated KV reads at higher GQA on long query batches.
+    const bool short_batch = Q->ne[1] <= 16 && gqa_ratio <= 8 && gqa_ratio % 2 == 0 &&
+        (Q->ne[0] == 64 || Q->ne[0] == 128 || (Q->ne[0] == 256 && Q->ne[1] * gqa_ratio <= 64));
+    return GGML_CUDA_CC_IS_RDNA4(cc) && amd_wmma_available(cc) && (existing || short_batch) &&
+        Q->ne[0] == V->ne[0] && Q->ne[1] > 8 && Q->ne[3] == 1 &&
         K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 && !getenv("GGML_CUDA_FATTN_Q4_0_PREFILL_OFF");
 }
 
@@ -960,8 +965,20 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
                 // 8 tokens x the 6 heads of a KV head: 48 columns, none of them empty (the 8x8 tile had 64 for 42 used)
                 ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 8, 6, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
             } else {
-                // prefill: two of the six heads per tile, 32 queries (same 64 columns as above)
-                ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                // Each prefill tile contains 32 queries and two query heads per KV head.
+                switch (dst->src[0]->ne[0]) {
+                    case 64:
+                        ggml_cuda_flash_attn_ext_mma_f16_case<64, 64, 32, 2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                        break;
+                    case 128:
+                        ggml_cuda_flash_attn_ext_mma_f16_case<128, 128, 32, 2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                        break;
+                    case 256:
+                        ggml_cuda_flash_attn_ext_mma_f16_case<256, 256, 32, 2, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0>(ctx, dst);
+                        break;
+                    default:
+                        GGML_ABORT("unsupported head size for direct Q4_0 prefill");
+                }
             }
             break;
 #endif

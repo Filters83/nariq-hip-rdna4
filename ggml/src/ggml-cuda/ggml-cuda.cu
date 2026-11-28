@@ -2296,23 +2296,7 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
-#if defined(GGML_USE_HIP)
-    static const int dflash_mmq = [] {
-        const char * env = getenv("LLAMA_DFLASH_MMQ");
-        if (env && strcmp(env, "2") == 0) {
-            return 2;
-        }
-        return env && strcmp(env, "1") == 0 ? 1 : 0;
-    }();
-    const bool narrow_projection = ne00 == 5120 && ne01 <= 1280;
-    const bool prefer_mmq = (dflash_mmq == 1 || (dflash_mmq == 2 && !narrow_projection)) &&
-        GGML_CUDA_CC_IS_RDNA4(cc) &&
-        ggml_get_op_params_i32(dst, 1) == GGML_HINT_PREFER_MMQ &&
-        ggml_cuda_should_use_mmq(src0->type, cc, ne11, /*n_experts =*/ 0);
-#else
-    constexpr bool prefer_mmq = false;
-#endif
-    if (!use_mmq_few && !prefer_mmq && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+    if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
         const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;

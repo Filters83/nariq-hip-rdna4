@@ -244,13 +244,4 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     build_dflash2_selector(*this, model, inp_tokens);
 
-    if (ubatch.n_tokens == 7) {
-        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
-            ggml_tensor * node = ggml_graph_node(gf, i);
-            if (node->op == GGML_OP_MUL_MAT && node->ne[1] == 7 &&
-                    (node->src[0]->type == GGML_TYPE_Q4_K || node->src[0]->type == GGML_TYPE_Q6_K)) {
-                ggml_mul_mat_set_hint(node, GGML_HINT_PREFER_MMQ);
-            }
-        }
-    }
 }

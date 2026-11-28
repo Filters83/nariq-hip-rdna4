@@ -1,15 +1,13 @@
 # HIP / ROCm (experimental)
 
 NariQ coded linear layers (`GGML_OP_TRELLIS`) run on RDNA AMD GPUs with the weights kept compressed, for decode
-and prefill, including banded output heads. Coded embedding lookups run on the CPU. There is no packaged ROCm
-build; build from source.
+and prefill, including banded output heads. On RDNA4, coded embedding lookups can read the pinned host table directly. Build from source.
 
 The HIP path shares the orchestration of `ggml/src/ggml-cuda/trellis.cu`. Decode (batch 1) uses a scalar GEMV
 (one thread per output row, integer dot products on the INT8 grid); prefill and batched runs on RDNA4 use a
 gfx12 WMMA (matrix-core) kernel (`128x128` 2D wave-tiled for `batch >= 32, N >= 128`) that decodes each 16x16
 weight tile into LDS and accumulates in fp32, paired with wave-shuffle fused blockwise Hadamard and MLP chain
-kernels. The scalar path remains the correctness oracle and the fallback for odd shapes / small batches; force
-it with `GGML_TRELLIS_HIP_MM=0`. Expect decode below the CUDA numbers; prefill is ~10x the scalar tier.
+kernels. The scalar path covers odd shapes and small batches. Expect decode below the CUDA numbers; prefill is ~10x the scalar tier.
 
 ## Build
 
@@ -32,6 +30,21 @@ Add `--mmproj /path/to/projector.gguf` for vision. Without `-c`, `llama-cli` fit
 memory and keeps 1 GiB in reserve; pass `-c N` to cap it. The default `32 GiB`-class card fits about 83K tokens of
 full offload at 3.0bpw (KV is 64 KiB/token); **64K is the tested working point** and leaves room for the vision
 projector.
+
+## RDNA4 runtime options
+
+DFlash2 uses HIP's shape-based few-row MMQ dispatch. Older launch scripts may still set `LLAMA_DFLASH_MMQ`. This build no longer reads it.
+
+The 48-column attention tile covers the six query heads per KV head for head size 256. Q4_0 prefill reads K and V directly for the validated shapes. Q8_0 and F16 retain the general flash-attention paths.
+
+| Variable | Effect |
+| --- | --- |
+| `GGML_TRELLIS_HIP_EMBED=0` | Decode coded embeddings on the CPU. |
+| `GGML_TRELLIS_HIP_MM=0` | Disable the RDNA4 matrix-core Trellis prefill path. |
+| `GGML_TRELLIS_HIP_I8=0` | Use the floating-point Trellis decode path. |
+| `GGML_TRELLIS_HIP_C6=0` | Use the preceding few-token Trellis verification kernel. |
+| `GGML_CUDA_FATTN_Q4_0_PREFILL_OFF=1` | Use generic flash attention for Q4_0 prefill. |
+| `GPU_RESOURCE_CACHE_SIZE=0` | Disable the HIP driver resource cache on Windows for the measured VRAM profile. |
 
 ## Checks
 

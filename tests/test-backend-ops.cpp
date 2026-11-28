@@ -12353,6 +12353,31 @@ static const ggml_type other_types[] = {
 #endif
 
 // Test cases for evaluation: should try to cover edge cases while using small input sizes to keep the runtime low
+static void add_rdna4_fattn_cases(std::vector<std::unique_ptr<test_case>> & test_cases) {
+    // RDNA4 direct-KV candidates and the generic fallbacks on matching shapes.
+    for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int hs : {64, 128, 256}) {
+            for (int gqa : {2, 4, 6, 8}) {
+                for (int nb : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 48, 512}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(
+                        hs, hs, 2, {gqa, 1}, 768, nb, true, false, 0, 0, GGML_PREC_F32, type, type, {0, 2, 1, 3}));
+                }
+            }
+        }
+    }
+    for (int hs : {64, 128, 256}) {
+        for (int gqa : {2, 4, 6, 8}) {
+            for (int kv : {8192, 32768}) {
+                for (int nb : {9, 16}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(
+                        hs, hs, 2, {gqa, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32,
+                        GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, true, false, 0, 0, 1));
+                }
+            }
+        }
+    }
+}
+
 static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     std::vector<std::unique_ptr<test_case>> test_cases;
     std::default_random_engine rng(0);
@@ -15875,6 +15900,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    add_rdna4_fattn_cases(test_cases);
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -16583,6 +16610,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+
+    add_rdna4_fattn_cases(test_cases);
 
     // flash attention at the Qwen3.8-27B shape (head 256, GQA 6): draft verification and prompt batches over a long KV cache
     for (ggml_type t : {GGML_TYPE_Q4_0, GGML_TYPE_F16}) {
