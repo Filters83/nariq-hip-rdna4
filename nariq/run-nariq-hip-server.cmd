@@ -11,6 +11,14 @@ if not defined MODEL set "MODEL=models\Qwen3.8-27B-NariQ-3.0bpw.gguf"
 if not defined DRAFT set "DRAFT=models\Qwen3.8-27B-DFlash2-Q4_K_M.gguf"
 if not defined MMPROJ set "MMPROJ=models\Qwen3.8-27B-NariQ-mmproj-BF16.gguf"
 if not defined CTX set "CTX=114688"
+rem GPU: DEVICE=ROCm1 (for example) picks one; otherwise the ROCm device with the most memory, so an integrated GPU
+rem listed as ROCm0 is skipped. "llama-server --list-devices" shows them.
+if not defined DEVICE for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "$l = & '%~dp0llama-server.exe' --list-devices 2>$null | Select-String 'ROCm\d+:.*\((\d+) MiB'; if ($l) { ($l | Sort-Object { [int]$_.Matches[0].Groups[1].Value } -Descending | Select-Object -First 1).Line.Trim().Split(':')[0] }"`) do set "DEVICE=%%D"
+if not defined DEVICE (
+    echo No ROCm GPU found. Check that the AMD Adrenalin driver is installed and the card is supported.
+    exit /b 1
+)
+echo Using GPU %DEVICE%
 if not exist "%MODEL%" (
     echo Model not found: %MODEL%
     echo Download it from https://huggingface.co/nari-labs/Qwen3.8-27B-NariQ-GGUF or set MODEL to its path.
@@ -24,9 +32,9 @@ set "GPU_RESOURCE_CACHE_SIZE=0"
 set "VISION="
 if exist "%MMPROJ%" set VISION=--mmproj "%MMPROJ%" --no-mmproj-offload
 set "SPEC="
-if exist "%DRAFT%" set SPEC=--spec-type draft-dflash --spec-draft-model "%DRAFT%" --spec-draft-device ROCm0 --spec-draft-ngl 99 --spec-draft-type-k q4_0 --spec-draft-type-v q4_0 --spec-draft-n-max 6 --spec-draft-temp 0.8 -bs
+if exist "%DRAFT%" set SPEC=--spec-type draft-dflash --spec-draft-model "%DRAFT%" --spec-draft-device %DEVICE% --spec-draft-ngl 99 --spec-draft-type-k q4_0 --spec-draft-type-v q4_0 --spec-draft-n-max 6 --spec-draft-temp 0.8 -bs
 rem -tb 1: one CPU thread for batches (the CPU part of the graph is tiny; more threads only spin)
-"%~dp0llama-server.exe" --model "%MODEL%" %VISION% --device ROCm0 --n-gpu-layers 99 --ctx-size %CTX% --parallel 1 ^
+"%~dp0llama-server.exe" --model "%MODEL%" %VISION% --device %DEVICE% --n-gpu-layers 99 --ctx-size %CTX% --parallel 1 ^
     --flash-attn on --cache-type-k q4_0 --cache-type-v q4_0 --batch-size 512 --ubatch-size 512 -tb 1 ^
     --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --repeat-penalty 1 --jinja --reasoning-effort medium ^
     --cache-ram 4096 --ctx-checkpoints 12 --fit off %SPEC% --host 127.0.0.1 --port 8080 %*

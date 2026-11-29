@@ -40,9 +40,12 @@ nari-llama.cpp itself, not ggml-org master.
 
 ## Release
 
-The Releases have a ready-to-run Windows build, `llama.cpp-nariq-hip-win-x64-e003768ba`. It contains:
-- `llama-server` and the ROCm 10.2 math libraries;
-- the launcher `run-nariq-hip-server.cmd`.
+The Releases have a ready-to-run Windows build: nothing to compile. Since the second release it is built for every
+RDNA4 card and the RDNA3 desktop cards (see [Requirements](#requirements)). It contains:
+- `llama-server` and the ROCm 10.2 math libraries, with their kernels for those GPUs;
+- the launcher `run-nariq-hip-server.cmd`, which picks the AMD GPU with the most memory.
+
+The first release (`e003768ba`) only supports the RX 9070 / 9070 XT.
 
 To build it yourself instead, see [Building from source](#building-from-source-windows).
 
@@ -127,8 +130,22 @@ GET_ROWS 239/239, TRELLIS_GET_ROWS 42/42.
 ## Requirements
 
 - Windows 10/11 x64. Tested on Windows 11 Pro.
-- AMD Radeon RX 9070 / 9070 XT (gfx1201) with 16 GB. Other RDNA4 cards may work but are untested; RDNA3 and older are
-  not supported by this build.
+- An AMD Radeon card from this table:
+
+  | Family | GPU target | Cards | Status |
+  |---|---|---|---|
+  | RDNA4 | gfx1201 | RX 9070 XT, RX 9070, RX 9070 GRE | **tested** (RX 9070) |
+  | RDNA4 | gfx1200 | RX 9060 XT, RX 9060 | built, not tested |
+  | RDNA3 | gfx1100 | RX 7900 XTX, RX 7900 XT, RX 7900 GRE | built, not tested |
+  | RDNA3 | gfx1101 | RX 7800 XT, RX 7700 XT | built, not tested |
+  | RDNA3 | gfx1102 | RX 7600 XT, RX 7600 | built, not tested |
+
+  The optimisations listed above are written for RDNA4 and are switched on only there. On RDNA3 the same build uses the
+  generic paths, so expect lower speed than on RDNA4.
+
+  The model needs a 16 GB card for long contexts. On 8-12 GB cards, lower `CTX` and drop the draft.
+
+  Integrated GPUs (Radeon 780M, Strix Point/Halo) and RDNA2 or older are not in the build.
 - An AMD Adrenalin driver that ships the HIP runtime (`amdhip64_7.dll` in System32). Tested with 26.11.2. No ROCm
   install is needed: the release folder contains hipBLAS, rocBLAS, hipBLASLt and rocSOLVER from ROCm 10.2.
 - About 14 GB of free VRAM for the 112K context, and 16 GB+ of system RAM. Close GPU-heavy apps (browsers with
@@ -159,6 +176,7 @@ The launcher accepts these variables, set before running it:
 | `DRAFT` | `models\Qwen3.8-27B-DFlash2-Q4_K_M.gguf` (skipped if missing) |
 | `MMPROJ` | `models\Qwen3.8-27B-NariQ-mmproj-BF16.gguf` (skipped if missing) |
 | `CTX` | `114688` (112K tokens) |
+| `DEVICE` | the ROCm GPU with the most memory, for example `ROCm0`. Set `DEVICE=ROCm1` to choose one: `llama-server --list-devices` lists them, and it matters on PCs whose CPU has an integrated Radeon GPU |
 
 Extra arguments are passed to `llama-server`, for example `run-nariq-hip-server.cmd --port 8081`.
 
@@ -168,11 +186,11 @@ What the launcher runs:
 set LLAMA_ARG_SPEC_DRAFT_SAMPLING=probabilistic
 set GPU_RESOURCE_CACHE_SIZE=0
 llama-server --model models\Qwen3.8-27B-NariQ-3.0bpw.gguf --mmproj models\Qwen3.8-27B-NariQ-mmproj-BF16.gguf ^
-  --no-mmproj-offload --device ROCm0 --n-gpu-layers 99 --ctx-size 114688 --parallel 1 ^
+  --no-mmproj-offload --device %DEVICE% --n-gpu-layers 99 --ctx-size 114688 --parallel 1 ^
   --flash-attn on --cache-type-k q4_0 --cache-type-v q4_0 --batch-size 512 --ubatch-size 512 -tb 1 ^
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0 --repeat-penalty 1 --jinja --reasoning-effort medium ^
   --cache-ram 4096 --ctx-checkpoints 12 --fit off ^
-  --spec-type draft-dflash --spec-draft-model models\Qwen3.8-27B-DFlash2-Q4_K_M.gguf --spec-draft-device ROCm0 ^
+  --spec-type draft-dflash --spec-draft-model models\Qwen3.8-27B-DFlash2-Q4_K_M.gguf --spec-draft-device %DEVICE% ^
   --spec-draft-ngl 99 --spec-draft-type-k q4_0 --spec-draft-type-v q4_0 --spec-draft-n-max 6 --spec-draft-temp 0.8 -bs ^
   --host 127.0.0.1 --port 8080
 ```
@@ -190,7 +208,12 @@ Notes:
 - On Windows, after a few days of uptime the driver can start putting part of the server in shared memory even with
   VRAM free. Every build then slows down by 5-45%. In Task Manager, the "Shared GPU memory" of `llama-server` goes
   well above 0.54 GB. A reboot fixes it.
-- Only one slot (`--parallel 1`) and one GPU have been tested.
+- Only one slot (`--parallel 1`) and one GPU (RX 9070) have been tested.
+- If you see `ROCm error` followed by `ggml-cuda.cu:NNN`, the line above it holds the actual error. The path in that
+  line is only the source file name embedded at build time. Usual causes:
+  - an unsupported GPU (check the table in [Requirements](#requirements));
+  - the integrated GPU picked instead of the card (set `DEVICE`);
+  - an old driver.
 
 ## Building from source (Windows)
 
@@ -202,11 +225,23 @@ This is for building the same server as the release zip yourself.
 - Git and Python 3.12;
 - the AMD Adrenalin driver, for the HIP runtime used when the server runs.
 
-**1. ROCm SDK.** Install the ROCm 10.2 Python wheels for gfx1201 from
-[TheRock](https://github.com/ROCm/TheRock) into a venv. They provide Clang 24, the HIP headers and the math
-libraries. Follow TheRock's Windows instructions with the gfx120X package index. The packages used here, all version
-10.2.0, are `rocm`, `rocm-sdk-core`, `rocm-sdk-devel`, `rocm-sdk-libraries` and `rocm-sdk-device-gfx1201`. The steps
-below assume the venv is in `C:\rocm-venv`.
+**1. ROCm SDK.** Install the ROCm 10.2 Python wheels from [TheRock](https://github.com/ROCm/TheRock) into a venv. They
+provide:
+- Clang 24 and the HIP headers;
+- the math libraries;
+- one `rocm-sdk-device-<gfx>` package per GPU target, with the rocBLAS and hipBLASLt kernels for that GPU.
+
+The packages used here, all version 10.2.0, came from AMD's index `https://stable.repo.amd.com/rocm/whl-next/`. The
+steps below assume the venv is in `C:\rocm-venv`:
+
+```bat
+py -3.12 -m venv C:\rocm-venv
+C:\rocm-venv\Scripts\python -m pip install --index-url https://stable.repo.amd.com/rocm/whl-next/ ^
+  rocm==10.2.0 rocm-sdk-core==10.2.0 rocm-sdk-devel==10.2.0 rocm-sdk-libraries==10.2.0 ^
+  rocm-sdk-device-gfx1201==10.2.0
+```
+
+For more GPUs, add their packages: `rocm-sdk-device-gfx1200`, `-gfx1100`, `-gfx1101`, `-gfx1102`. Each is 200-400 MB.
 
 **2. Source:**
 
@@ -221,10 +256,14 @@ cd nariq-hip-rdna4
 set "ROCM_ROOT=C:\rocm-venv\Lib\site-packages\_rocm_sdk_devel"
 set "HIP_PATH=%ROCM_ROOT%"
 set "PATH=%ROCM_ROOT%\lib\llvm\bin;%ROCM_ROOT%\bin;%PATH%"
-cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON -DGPU_TARGETS=gfx1201 ^
+cmake -S . -B build-hip -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_HIP=ON "-DGPU_TARGETS=gfx1201" ^
   -DCMAKE_C_COMPILER="%ROCM_ROOT%/lib/llvm/bin/clang.exe" -DCMAKE_CXX_COMPILER="%ROCM_ROOT%/lib/llvm/bin/clang++.exe"
 cmake --build build-hip --target llama-server
 ```
+
+`GPU_TARGETS` sets the GPUs the build runs on. Build only for your own card, because each target adds to the build time
+and to the size of `ggml-hip.dll`. The release uses `"-DGPU_TARGETS=gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"`, which
+makes `ggml-hip.dll` 354 MB instead of 84 MB for one target.
 
 Add `test-backend-ops` to the targets for the kernel tests:
 `build-hip\bin\test-backend-ops test -b ROCm0 -o TRELLIS`.
